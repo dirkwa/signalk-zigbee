@@ -3,6 +3,7 @@ import {
   applyDefaults,
   isSerialDirectory,
   validate,
+  Z2M_ESPOS_DEFAULT_TAG,
   Z2M_ESPOS_IMAGE,
   Z2M_OFFICIAL_DEFAULT_TAG,
   Z2M_OFFICIAL_IMAGE,
@@ -72,7 +73,11 @@ describe("z2mImage", () => {
       image: Z2M_OFFICIAL_IMAGE,
       tag: Z2M_OFFICIAL_DEFAULT_TAG,
     });
-    expect(z2mImage(espos!)).toEqual({ image: Z2M_ESPOS_IMAGE, tag: "latest" });
+    expect(z2mImage(espos!)).toEqual({
+      image: Z2M_ESPOS_IMAGE,
+      tag: Z2M_ESPOS_DEFAULT_TAG,
+    });
+    expect(Z2M_ESPOS_DEFAULT_TAG).toMatch(/^sha-[0-9a-f]{7}$/);
     expect(z2mImage(custom!)).toEqual({
       image: Z2M_OFFICIAL_IMAGE,
       tag: Z2M_OFFICIAL_DEFAULT_TAG,
