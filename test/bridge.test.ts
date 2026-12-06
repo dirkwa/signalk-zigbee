@@ -1,11 +1,13 @@
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActionResult } from "@signalk/server-api";
 import {
   BridgeRequestError,
   pairingEnd,
+  RECENT_MS,
   secondsUntil,
+  unstableNote,
   ZigbeeBridge,
   type BridgeApp,
   type MqttClientLike,
@@ -236,6 +238,107 @@ describe("ZigbeeBridge", () => {
     expect(bridge.status()[0]!.online).toBe(false);
   });
 
+  describe("when Zigbee2MQTT is unsteady", () => {
+    const LOST = {
+      level: "error",
+      message: "Adapter disconnected, stopping",
+      namespace: "z2m",
+    };
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("fails a bridge request at once while Zigbee2MQTT is offline", async () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      mqtt.deliver(`${BASE}/bridge/logging`, LOST);
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "offline" });
+      const err = (await bridge
+        .permitJoin("main", 254)
+        .catch((e: unknown) => e)) as BridgeRequestError;
+      expect(err).toBeInstanceOf(BridgeRequestError);
+      expect(err.statusCode).toBe(503);
+      expect(err.message).toBe(
+        "Zigbee2MQTT is offline (last error: Adapter disconnected, stopping)",
+      );
+      expect(mqtt.published).toHaveLength(0);
+    });
+
+    it("counts restarts, lost coordinators and the last error", () => {
+      makeBridge();
+      // A retained offline state says nothing about when it went.
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "offline" });
+      expect(bridge.status()[0]!.offlineSince).toBeUndefined();
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      for (let i = 0; i < 2; i++) {
+        mqtt.deliver(`${BASE}/bridge/logging`, LOST);
+        mqtt.deliver(`${BASE}/bridge/state`, { state: "offline" });
+        expect(bridge.status()[0]!.offlineSince).toMatch(/^\d{4}-/);
+        mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      }
+      // Neither other levels nor stray payloads touch the last error.
+      mqtt.deliver(`${BASE}/bridge/logging`, { level: "info", message: "hi" });
+      mqtt.emit("message", `${BASE}/bridge/logging`, Buffer.from("garbage"));
+      const s = bridge.status()[0]!;
+      expect(s.recentRestarts).toBe(3);
+      expect(s.recentAdapterDisconnects).toBe(2);
+      expect(s.offlineSince).toBeUndefined();
+      expect(s.lastError?.message).toBe("Adapter disconnected, stopping");
+      expect(s.lastError?.at).toMatch(/^\d{4}-/);
+    });
+
+    it("does not count the retained online state after an MQTT reconnect", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      mqtt.emit("close");
+      mqtt.emit("connect");
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      expect(bridge.status()[0]!.recentRestarts).toBe(0);
+    });
+
+    it("forgets restarts and disconnects after ten minutes", () => {
+      vi.useFakeTimers();
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      mqtt.deliver(`${BASE}/bridge/logging`, LOST);
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "offline" });
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      vi.advanceTimersByTime(RECENT_MS - 1);
+      expect(bridge.status()[0]!.recentRestarts).toBe(1);
+      vi.advanceTimersByTime(2);
+      const s = bridge.status()[0]!;
+      expect(s.recentRestarts).toBe(0);
+      expect(s.recentAdapterDisconnects).toBe(0);
+    });
+
+    it("reports again once a restart no longer counts, until stopped", async () => {
+      vi.useFakeTimers();
+      let changes = 0;
+      bridge = new ZigbeeBridge(app, {
+        url: "mqtt://127.0.0.1:1883",
+        networks: [{ id: "main", baseTopic: BASE }],
+        pathTemplate: "zigbee.{network}.{name}",
+        overrides: [],
+        connect: () => mqtt,
+        onChange: () => changes++,
+      });
+      bridge.start();
+      mqtt.emit("connect");
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "offline" });
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      const before = changes;
+      vi.advanceTimersByTime(RECENT_MS + 1000);
+      expect(changes).toBe(before + 1);
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "offline" });
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      await bridge.stop();
+      const stopped = changes;
+      vi.advanceTimersByTime(RECENT_MS + 1000);
+      expect(changes).toBe(stopped);
+    });
+  });
+
   it("forgets the bridge state when the broker connection drops", () => {
     makeBridge();
     mqtt.emit("connect");
@@ -404,6 +507,22 @@ describe("ZigbeeBridge", () => {
           advanced: { last_seen: "ISO_8601" },
         },
       });
+    });
+
+    it("waits for Zigbee2MQTT to come online before asking", () => {
+      makeBridge();
+      const info = {
+        config: { device_options: {}, advanced: { last_seen: "disable" } },
+      };
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "offline" });
+      mqtt.deliver(`${BASE}/bridge/info`, info);
+      expect(mqtt.published).toHaveLength(0);
+      expect(app.errors).toHaveLength(0);
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      mqtt.deliver(`${BASE}/bridge/info`, info);
+      expect(mqtt.published.map((m) => m.topic)).toEqual([
+        `${BASE}/bridge/request/options`,
+      ]);
     });
 
     it("asks again after Zigbee2MQTT refused the options", async () => {
@@ -580,5 +699,46 @@ describe("pairing window", () => {
     expect(secondsUntil(10_001, 0)).toBe(11);
     expect(secondsUntil(10_000, 10_000)).toBeUndefined();
     expect(secondsUntil(undefined, 0)).toBeUndefined();
+  });
+});
+
+describe("unstableNote", () => {
+  it("is empty while Zigbee2MQTT runs steadily", () => {
+    expect(
+      unstableNote({
+        coordinator: "espos",
+        recentRestarts: 1,
+        recentAdapterDisconnects: 1,
+      }),
+    ).toBe("");
+  });
+
+  it("points at a second Zigbee2MQTT for an espOS coordinator", () => {
+    expect(
+      unstableNote({
+        coordinator: "espos",
+        recentRestarts: 3,
+        recentAdapterDisconnects: 3,
+      }),
+    ).toBe(
+      ", lost the espOS coordinator 3× in 10 min; is another Zigbee2MQTT using it?",
+    );
+    expect(
+      unstableNote({
+        coordinator: "usb",
+        recentRestarts: 2,
+        recentAdapterDisconnects: 2,
+      }),
+    ).toBe(", lost the coordinator 2× in 10 min");
+  });
+
+  it("reports restarts without lost coordinators", () => {
+    expect(
+      unstableNote({
+        coordinator: "usb",
+        recentRestarts: 2,
+        recentAdapterDisconnects: 0,
+      }),
+    ).toBe(", restarted 2× in 10 min");
   });
 });

@@ -104,6 +104,13 @@ that network's Zigbee2MQTT when the coordinator announces a new address.
 Coordinators seen on mDNS that no network uses yet are listed in the plugin
 status and in the web app.
 
+Set up each espOS coordinator on one Signal K server only. Every server on
+the LAN sees it on mDNS, and the coordinator lets a newly connecting client
+take over from the connected one. Two Zigbee2MQTT instances on the same
+coordinator therefore throw each other off every minute or so, and neither
+can pair devices. The web app says so when Zigbee2MQTT keeps losing its
+coordinator.
+
 ### Existing broker and Zigbee2MQTT
 
 Where Mosquitto and Zigbee2MQTT already run elsewhere, or the host has no
@@ -131,6 +138,10 @@ the device into pairing mode (on most Sonoff sensors: hold the button for
 five seconds). A new device is named after its IEEE address; admins can
 **Rename** it right in the device list. The full Zigbee2MQTT interface is
 linked from the same page, for OTA updates and the network map.
+
+Pairing needs Zigbee2MQTT online. While it is offline, **Allow pairing**
+answers at once with Zigbee2MQTT's last error, and the network shows how
+often Zigbee2MQTT restarted or lost its coordinator in the last ten minutes.
 
 ## Signal K paths
 
