@@ -366,6 +366,8 @@ export class ZigbeeBridge {
       for (const net of this.networks.values()) {
         net.online = undefined;
         net.offlineSince = undefined;
+        // What happens while the bridge cannot see has no known reason.
+        net.offlineReason = undefined;
       }
       this.options.onChange?.();
     });
@@ -586,13 +588,16 @@ export class ZigbeeBridge {
           this.noteRecent(net.restarts);
         }
         net.offlineSince = undefined;
-      } else if (online === false && net.online === true) {
-        net.offlineSince = Date.now();
-        const last = net.lastError;
-        net.offlineReason =
-          last !== undefined && last.tick >= monotonic() - REASON_WINDOW_MS
-            ? { message: last.message, at: last.at }
-            : undefined;
+      } else if (online === false) {
+        // Only a transition the bridge saw has a time and a reason.
+        if (net.online === true) {
+          net.offlineSince = Date.now();
+          const last = net.lastError;
+          net.offlineReason =
+            last !== undefined && last.tick >= monotonic() - REASON_WINDOW_MS
+              ? { message: last.message, at: last.at }
+              : undefined;
+        }
         this.failPending(net);
       }
       net.online = online;

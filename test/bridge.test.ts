@@ -331,6 +331,26 @@ describe("ZigbeeBridge", () => {
       expect(err.message).toMatch(/Adapter disconnected/);
     });
 
+    it("fails a request waiting for the first bridge state when it is offline", async () => {
+      makeBridge([], 60_000);
+      const opened = bridge.permitJoin("main", 254).catch((e: unknown) => e);
+      await Promise.resolve();
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "offline" });
+      const err = (await opened) as BridgeRequestError;
+      expect(err.statusCode).toBe(503);
+      expect(err.message).toBe("Zigbee2MQTT is offline");
+    });
+
+    it("forgets the reason when the broker connection drops", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      mqtt.deliver(`${BASE}/bridge/logging`, LOST);
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "offline" });
+      expect(bridge.status()[0]!.offlineReason).toBeDefined();
+      mqtt.emit("close");
+      expect(bridge.status()[0]!.offlineReason).toBeUndefined();
+    });
+
     it("does not block requests on an unknown bridge state", async () => {
       makeBridge([], 20);
       mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
