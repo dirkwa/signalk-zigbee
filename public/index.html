@@ -166,6 +166,7 @@
       }
       .notice {
         margin: 10px 0 0;
+        overflow-wrap: anywhere;
       }
     </style>
   </head>
@@ -416,7 +417,7 @@
 
       /**
        * Why a running network is not steady: lost coordinator connections,
-       * restarts, and Zigbee2MQTT's last error while it is unsteady.
+       * restarts, and the error Zigbee2MQTT logged before it went offline.
        */
       function troubleLines(net) {
         if (net.phase !== "running") return [];
@@ -440,8 +441,10 @@
           net.online === false ||
           lost >= UNSTABLE_COUNT ||
           restarts >= UNSTABLE_COUNT;
-        if (net.lastError && unsteady) {
-          lines.push(`Last error: ${net.lastError.message}`);
+        if (net.offlineReason && unsteady) {
+          lines.push(
+            `Last error before Zigbee2MQTT went offline: ${net.offlineReason.message}`,
+          );
         }
         return lines;
       }

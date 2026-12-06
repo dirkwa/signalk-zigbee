@@ -140,8 +140,9 @@ five seconds). A new device is named after its IEEE address; admins can
 linked from the same page, for OTA updates and the network map.
 
 Pairing needs Zigbee2MQTT online. While it is offline, **Allow pairing**
-answers at once with Zigbee2MQTT's last error, and the network shows how
-often Zigbee2MQTT restarted or lost its coordinator in the last ten minutes.
+answers at once, with the error Zigbee2MQTT logged right before going
+offline if there was one. When Zigbee2MQTT restarted or lost its
+coordinator twice or more in the last ten minutes, the network says so.
 
 ## Signal K paths
 

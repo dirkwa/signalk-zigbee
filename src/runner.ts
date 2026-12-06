@@ -128,8 +128,8 @@ export interface NetworkReport {
   recentRestarts: number;
   /** Zigbee2MQTT's lost coordinator connections in the last ten minutes. */
   recentAdapterDisconnects: number;
-  /** Zigbee2MQTT's last logged error. */
-  lastError?: { message: string; at: string };
+  /** The error Zigbee2MQTT logged right before it last went offline. */
+  offlineReason?: { message: string; at: string };
   /** Seconds until pairing closes; absent while it is closed. */
   pairingSeconds?: number;
   devices: NetworkStatus["devices"];
@@ -289,7 +289,7 @@ export class ZigbeeRunner {
           offlineSince: live?.offlineSince,
           recentRestarts: live?.recentRestarts ?? 0,
           recentAdapterDisconnects: live?.recentAdapterDisconnects ?? 0,
-          lastError: live?.lastError,
+          offlineReason: live?.offlineReason,
           pairingSeconds: live?.pairingSeconds,
           devices: live?.devices ?? [],
         };
