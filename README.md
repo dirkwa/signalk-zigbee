@@ -148,6 +148,11 @@ Pairing needs Zigbee2MQTT online. While it is offline, **Allow pairing**
 answers at once, with the error Zigbee2MQTT logged right before going
 offline if there was one. When Zigbee2MQTT restarted or lost its
 coordinator twice or more in the last ten minutes, the network says so.
+When the plugin runs Zigbee2MQTT and it keeps failing during start-up, so
+it never gets online, the plugin counts the restarts of its container and
+shows the cause from the container log, for example a coordinator that
+does not answer. **Allow pairing** and **Rename** add that cause to their
+answer.
 
 ## Signal K paths
 

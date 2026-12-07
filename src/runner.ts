@@ -22,7 +22,13 @@ import {
   type HostMount,
   type StopOptions,
 } from "signalk-container-helper";
-import { unstableNote, ZigbeeBridge, type NetworkStatus } from "./bridge.js";
+import {
+  BridgeRequestError,
+  RECENT_MS,
+  unstableNote,
+  ZigbeeBridge,
+  type NetworkStatus,
+} from "./bridge.js";
 import {
   applyDefaults,
   baseTopic,
@@ -53,12 +59,14 @@ import {
   z2mContainerName,
   Z2M_CONTAINER_PREFIX,
   containerGone,
+  coordinatorLinkError,
   describeDelay,
   exitCheckNeeded,
   isCharacterDevice,
   nextRetryAt,
   recoveryEstablished,
   recreateDeferred,
+  startErrorFromLogs,
   startRetryDelayMs,
   usbCoordinatorProblem,
   type CoordinatorAccess,
@@ -74,6 +82,8 @@ const RETRY_NOTE = /; trying again in .*$/;
 
 /** Group owning USB serial nodes on Debian-family hosts. */
 const SERIAL_GROUP = "dialout";
+/** Enough of the container log to reach back past one failed start. */
+const LOG_LINES_FOR_START_ERROR = 150;
 const MANAGER_TIMEOUT_MS = 120_000;
 const STOP_ATTEMPTS = 3;
 const STOP_RETRY_MS = 10_000;
@@ -122,6 +132,23 @@ interface NetworkRun {
    * when that start failed before `serialPort` was set.
    */
   triedAddress?: string;
+  /** Watches the container's restart count while Zigbee2MQTT is offline. */
+  startWatch?: ReturnType<typeof setInterval>;
+  /** The restart count last seen while offline; unset while online. */
+  restartCount?: number;
+  /** When the restart count rose while offline (monotonic ms). */
+  failedStarts?: number[];
+  /** The cause of the last failed start, from the container log. */
+  startError?: { message: string; coordinatorLink: boolean };
+  /** Reports again once the last failed start drops out of the window. */
+  startExpiry?: ReturnType<typeof setTimeout>;
+  /** The container manager reports no restart count (signalk-container < 1.31). */
+  noRestartCount?: boolean;
+  /**
+   * Bumped whenever the runner starts or recreates the container, so a
+   * sample taken across that does not set the new container's baseline.
+   */
+  containerGeneration?: number;
 }
 
 export interface NetworkReport {
@@ -142,6 +169,10 @@ export interface NetworkReport {
   recentRestarts: number;
   /** Zigbee2MQTT's lost coordinator connections in the last ten minutes. */
   recentAdapterDisconnects: number;
+  /** Failed Zigbee2MQTT starts in the last ten minutes, while offline. */
+  failedStarts: number;
+  /** The cause of the last failed start, while starts fail. */
+  startError?: { message: string; coordinatorLink: boolean };
   /** The error Zigbee2MQTT logged right before it last went offline. */
   offlineReason?: { message: string; at: string };
   /** Seconds until pairing closes; absent while it is closed. */
@@ -303,6 +334,7 @@ export class ZigbeeRunner {
           offlineSince: live?.offlineSince,
           recentRestarts: live?.recentRestarts ?? 0,
           recentAdapterDisconnects: live?.recentAdapterDisconnects ?? 0,
+          ...this.recentFailedStarts(run),
           offlineReason: live?.offlineReason,
           pairingSeconds: live?.pairingSeconds,
           devices: live?.devices ?? [],
@@ -319,7 +351,36 @@ export class ZigbeeRunner {
     if (this.bridge === undefined) {
       return Promise.reject(new Error("not started"));
     }
-    return this.bridge.permitJoin(networkId, seconds);
+    return this.withStartCause(
+      networkId,
+      this.bridge.permitJoin(networkId, seconds),
+    );
+  }
+
+  /**
+   * While starts fail, the bridge only knows that Zigbee2MQTT is offline,
+   * or that it did not answer when it never was online: add the cause.
+   */
+  private withStartCause<T>(
+    networkId: string,
+    request: Promise<T>,
+  ): Promise<T> {
+    return request.catch((err: unknown) => {
+      const run = this.runs.get(networkId);
+      const cause =
+        run === undefined ? undefined : this.recentFailedStarts(run);
+      if (
+        err instanceof BridgeRequestError &&
+        (err.statusCode === 503 || err.statusCode === 504) &&
+        cause?.startError !== undefined
+      ) {
+        throw new BridgeRequestError(
+          `${err.message}; Zigbee2MQTT fails to start: ${cause.startError.message}`,
+          err.statusCode,
+        );
+      }
+      throw err;
+    });
   }
 
   renameDevice(
@@ -330,7 +391,10 @@ export class ZigbeeRunner {
     if (this.bridge === undefined) {
       return Promise.reject(new Error("not started"));
     }
-    return this.bridge.renameDevice(networkId, ieeeAddress, name);
+    return this.withStartCause(
+      networkId,
+      this.bridge.renameDevice(networkId, ieeeAddress, name),
+    );
   }
 
   /** Web interface tokens of the networks started so far, by network id. */
@@ -479,7 +543,10 @@ export class ZigbeeRunner {
         .map((net) => ({ id: net.id, baseTopic: baseTopic(net.id) })),
       pathTemplate: settings.pathTemplate,
       overrides: settings.devices,
-      onChange: () => this.report(),
+      onChange: () => {
+        this.forgetFailedStarts();
+        this.report();
+      },
       managed: settings.manageContainers,
     });
     this.bridge.start();
@@ -759,11 +826,158 @@ export class ZigbeeRunner {
     return next;
   }
 
+  /** Failed starts in the window, and their cause, while offline. */
+  private recentFailedStarts(run: NetworkRun): {
+    failedStarts: number;
+    startError?: { message: string; coordinatorLink: boolean };
+  } {
+    if (this.networkOnline(run.net.id) === true) return { failedStarts: 0 };
+    const times = run.failedStarts ?? [];
+    const now = performance.now();
+    while (times.length > 0 && times[0]! < now - RECENT_MS) times.shift();
+    return times.length > 0
+      ? { failedStarts: times.length, startError: run.startError }
+      : { failedStarts: 0 };
+  }
+
+  /**
+   * After a start or recreate, the container may be a new one counting from
+   * 0, or a kept one with restarts from long ago: the next sample sets the
+   * baseline either way. A failed start before that sample goes uncounted,
+   * which the threshold of two absorbs.
+   */
+  private newContainer(run: NetworkRun): void {
+    run.containerGeneration = (run.containerGeneration ?? 0) + 1;
+    run.restartCount = undefined;
+  }
+
+  /**
+   * Zigbee2MQTT that is online started fine: its later exits are restarts,
+   * which the bridge counts, and earlier failed starts are over. Called on
+   * every bridge change, so even a short online stretch between two samples
+   * moves the baseline.
+   */
+  private forgetFailedStarts(): void {
+    for (const run of this.runs.values()) {
+      if (this.networkOnline(run.net.id) !== true) continue;
+      run.restartCount = undefined;
+      run.failedStarts = undefined;
+      run.startError = undefined;
+      clearTimeout(run.startExpiry);
+      run.startExpiry = undefined;
+      // A sample still under way saw the run that just came online.
+      run.containerGeneration = (run.containerGeneration ?? 0) + 1;
+    }
+  }
+
+  /**
+   * Reports again when the oldest failed start leaves the window, then
+   * for the next one, so the status line counts down with the web app.
+   */
+  private scheduleStartExpiry(run: NetworkRun): void {
+    clearTimeout(run.startExpiry);
+    run.startExpiry = undefined;
+    const times = run.failedStarts ?? [];
+    const now = performance.now();
+    while (times.length > 0 && times[0]! < now - RECENT_MS) times.shift();
+    const oldest = times[0];
+    if (oldest === undefined) return;
+    const wait = Math.max(0, oldest + RECENT_MS - now) + 1000;
+    run.startExpiry = setTimeout(() => {
+      run.startExpiry = undefined;
+      this.report();
+      this.scheduleStartExpiry(run);
+    }, wait);
+    run.startExpiry.unref?.();
+  }
+
+  /**
+   * A Zigbee2MQTT that fails during start-up never reaches MQTT, so the
+   * bridge sees only a retained offline. Its container restarts after each
+   * failure, so a rising restart count while offline counts failed starts,
+   * and the container log says why. Sampled only while offline.
+   */
+  private watchStarts(run: NetworkRun, signal: AbortSignal): void {
+    if (run.startWatch !== undefined || run.container === undefined) return;
+    let checking = false;
+    run.startWatch = setInterval(() => {
+      if (checking || signal.aborted) return;
+      checking = true;
+      void this.checkStarts(run, signal)
+        .catch((err: unknown) => {
+          this.app.debug(`${run.net.id}: start check failed: ${errMsg(err)}`);
+        })
+        .finally(() => {
+          checking = false;
+        });
+    }, DEVICE_WATCH_INTERVAL_MS);
+  }
+
+  private async checkStarts(
+    run: NetworkRun,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const container = run.container;
+    if (container === undefined || run.noRestartCount === true) return;
+    // A stopped container (a stick unplugged, say) has nothing to count.
+    if (run.phase !== "running") return;
+    if (this.networkOnline(run.net.id) === true) {
+      this.forgetFailedStarts();
+      return;
+    }
+    const generation = run.containerGeneration;
+    const { restartCount } = await container.getStateDetail();
+    // Online meanwhile, or the container was replaced: the sample is stale.
+    if (
+      signal.aborted ||
+      run.containerGeneration !== generation ||
+      this.networkOnline(run.net.id) === true
+    ) {
+      return;
+    }
+    if (restartCount === undefined) {
+      run.noRestartCount = true;
+      return;
+    }
+    const before = run.restartCount;
+    run.restartCount = restartCount;
+    // A recreated container starts counting from 0 again.
+    if (before === undefined || restartCount <= before) return;
+    const now = performance.now();
+    run.failedStarts ??= [];
+    for (let i = before; i < restartCount; i++) run.failedStarts.push(now);
+    this.scheduleStartExpiry(run);
+    // The cause of this failure, or none: not the cause of an earlier one.
+    run.startError = undefined;
+    try {
+      const lines = await container.getLogs({
+        tail: LOG_LINES_FOR_START_ERROR,
+      });
+      if (signal.aborted || this.networkOnline(run.net.id) === true) return;
+      const message = startErrorFromLogs(lines ?? []);
+      if (message !== undefined) {
+        run.startError = {
+          message,
+          coordinatorLink: coordinatorLinkError(message),
+        };
+      }
+    } catch (err) {
+      // The container can be recreated between the two calls.
+      this.app.debug(`${run.net.id}: could not read its log: ${errMsg(err)}`);
+    } finally {
+      if (!signal.aborted) this.report();
+    }
+  }
+
   private async stopWatching(run: NetworkRun): Promise<void> {
     clearInterval(run.exitCheck);
     run.exitCheck = undefined;
     clearTimeout(run.startRetry);
     run.startRetry = undefined;
+    clearInterval(run.startWatch);
+    run.startWatch = undefined;
+    clearTimeout(run.startExpiry);
+    run.startExpiry = undefined;
     const done = Promise.all([run.watch?.stop(), run.stickWork]);
     run.watch = undefined;
     if (!(await settledWithin(done, STICK_WORK_STOP_MS))) {
@@ -839,6 +1053,7 @@ export class ZigbeeRunner {
       // back-off, so the next exit is again retried within one interval.
       run.exitFailures = undefined;
       run.exitRetryAt = undefined;
+      this.newContainer(run);
       this.setPhase(net.id, "running");
     } catch (err) {
       if (signal.aborted) return;
@@ -1028,7 +1243,9 @@ export class ZigbeeRunner {
       run.starting = run.container.start(tag, { signal });
       await run.starting;
       if (signal.aborted) return;
+      this.newContainer(run);
       this.setPhase(net.id, "running");
+      this.watchStarts(run, signal);
     } catch (err) {
       if (signal.aborted) return;
       this.setPhase(net.id, "error", errMsg(err));
