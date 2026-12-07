@@ -175,6 +175,21 @@ interface NetworkState extends BridgeNetwork {
   lastSeen: Map<string, number>;
   /** Whether Zigbee2MQTT still has to restart for availability to start. */
   restart: "none" | "needed" | "requested";
+  /** Timed retries of that restart so far; see `retryRestartLater`. */
+  restartTries: number;
+  /** The pending timed retry of that restart. */
+  restartTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Whether this Zigbee2MQTT's bridge/info carries restart_required. */
+  restartRequiredKnown: boolean;
+  /**
+   * After an MQTT gap, until the next device list: the list the bridge has
+   * may give a name to a device that no longer has it.
+   */
+  awaitingList: boolean;
+  /** Names whose offline mark or held state came after that gap. */
+  afterGap: Set<string>;
+  /** Names that came back online in that gap, released after the list. */
+  releaseAfterList: Set<string>;
 }
 
 interface ReportedState {
@@ -204,6 +219,10 @@ const MAX_EARLY_STATES = 256;
 /** Zigbee2MQTT echoes this field in the matching bridge/response. */
 const TRANSACTION_BYTES = 6;
 const AVAILABILITY_SUFFIX = "/availability";
+/** Wait before asking again for a restart that could not be asked for. */
+const RESTART_RETRY_MS = 30_000;
+/** How often that is done before waiting for a bridge/info instead. */
+const RESTART_TRIES = 5;
 const DEVICE_TOPIC_SUFFIXES = ["/set", "/get"];
 /** How far back restarts and adapter disconnects are counted. */
 export const RECENT_MS = 10 * 60_000;
@@ -279,11 +298,19 @@ function countRecent(times: number[], now = monotonic()): number {
  * Keeps the newest entry per device in insertion order, dropping the oldest
  * past `MAX_EARLY_STATES` (topics that never become devices, like groups).
  */
-function remember<T>(map: Map<string, T>, name: string, value: T): void {
+function remember<T>(
+  map: Map<string, T>,
+  name: string,
+  value: T,
+  keep: (key: string) => boolean = () => false,
+): void {
   map.delete(name);
-  if (map.size >= MAX_EARLY_STATES) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
+  if (!keep(name) && map.size >= MAX_EARLY_STATES) {
+    for (const key of map.keys()) {
+      if (keep(key)) continue;
+      map.delete(key);
+      break;
+    }
   }
   map.set(name, value);
 }
@@ -400,6 +427,12 @@ export class ZigbeeBridge {
         held: new Map(),
         lastSeen: new Map(),
         restart: "none",
+        restartTries: 0,
+        restartTimer: undefined,
+        restartRequiredKnown: false,
+        awaitingList: false,
+        afterGap: new Set(),
+        releaseAfterList: new Set(),
       });
     }
   }
@@ -440,6 +473,9 @@ export class ZigbeeBridge {
         // Nor can a report from before the gap tell a later one apart from
         // what was missed: freshness is judged again from the replay on.
         net.lastSeen.clear();
+        net.awaitingList = true;
+        net.afterGap.clear();
+        net.releaseAfterList.clear();
       }
       this.options.onChange?.();
     });
@@ -459,6 +495,10 @@ export class ZigbeeBridge {
     this.client = undefined;
     this.connected = false;
     for (const timer of this.expiryTimers) clearTimeout(timer);
+    for (const net of this.networks.values()) {
+      clearTimeout(net.restartTimer);
+      net.restartTimer = undefined;
+    }
     this.expiryTimers.clear();
     for (const [transaction, request] of this.pending) {
       clearTimeout(request.timer);
@@ -686,8 +726,14 @@ export class ZigbeeBridge {
         if (net.online === false && net.offlineSince !== undefined) {
           this.noteRecent(net.restarts);
         }
-        // Any return from offline is a new run, which checks availability.
-        if (net.online === false) net.restart = "none";
+        // Zigbee2MQTT that reports restart_required settles the restart
+        // through bridge/info: an offline and online may be no more than
+        // its MQTT reconnecting. Without that field, a return from offline
+        // is taken as the new run.
+        if (net.online === false && !net.restartRequiredKnown) {
+          net.restart = "none";
+          net.restartTries = 0;
+        }
         net.offlineSince = undefined;
       } else if (online === false) {
         // Only a transition the bridge saw has a time and a reason.
@@ -762,16 +808,25 @@ export class ZigbeeBridge {
     const seen = lastSeenMs(body as Record<string, unknown>);
     const newest = net.lastSeen.get(rest);
     if (seen !== undefined) {
-      remember(net.lastSeen, rest, Math.max(seen, newest ?? seen));
+      remember(net.lastSeen, rest, Math.max(seen, newest ?? seen), (n) =>
+        net.devices.has(n),
+      );
     }
     if (net.offline.has(rest)) {
       const fresh = seen !== undefined && newest !== undefined && seen > newest;
       if (!fresh) {
-        remember(net.held, rest, state);
+        // Only names the device list does not know are capped.
+        this.hold(net, rest, state);
         return;
       }
       net.offline.delete(rest);
       net.held.delete(rest);
+    }
+    // After an MQTT gap, the device list decides whose state this is: kept
+    // with what arrives before the list, newest first over a held one.
+    if (net.awaitingList) {
+      remember(net.earlyState, rest, state);
+      return;
     }
     this.deliverState(net, rest, state);
   }
@@ -851,17 +906,30 @@ export class ZigbeeBridge {
   ): void {
     if (online) {
       net.offline.delete(name);
+      // Until the device list after an MQTT gap says who has the name now,
+      // a held state may be another device's: release it after the list.
+      if (net.awaitingList) {
+        net.releaseAfterList.add(name);
+        return;
+      }
       const held = net.held.get(name);
       net.held.delete(name);
       if (held !== undefined) this.deliverState(net, name, held);
       return;
     }
     net.offline.add(name);
+    if (net.awaitingList) net.afterGap.add(name);
     const early = net.earlyState.get(name);
     net.earlyState.delete(name);
-    if (early !== undefined) remember(net.held, name, early);
+    if (early !== undefined) this.hold(net, name, early);
     const entry = net.devices.get(name);
     if (entry?.enabled) this.emitEmpty(net, entry);
+  }
+
+  /** Holds an offline device's state; capped only for unlisted names. */
+  private hold(net: NetworkState, name: string, state: ReportedState): void {
+    remember(net.held, name, state, (n) => net.devices.has(n));
+    if (net.awaitingList) net.afterGap.add(name);
   }
 
   /** Clears every path of a device, now. */
@@ -893,7 +961,11 @@ export class ZigbeeBridge {
     // does; once it does not, the restart has happened.
     const required = (info as { restart_required?: unknown } | undefined)
       ?.restart_required;
-    if (required === false && net.restart === "needed") net.restart = "none";
+    if (typeof required === "boolean") net.restartRequiredKnown = true;
+    if (required === false && net.restart === "needed") {
+      net.restart = "none";
+      net.restartTries = 0;
+    }
     if (net.restart === "needed" && net.online !== false) this.restartZ2m(net);
     // A retained bridge/info outlives the run that published it; ask the
     // next run, whose bridge/info comes once it is online.
@@ -958,6 +1030,7 @@ export class ZigbeeBridge {
           this.options.managed !== false
         ) {
           net.restart = "needed";
+          this.retryRestartLater(net);
         }
         if (this.client === undefined) return;
         this.app.error(
@@ -972,16 +1045,40 @@ export class ZigbeeBridge {
     this.request(net, "restart", {}).then(
       () => {
         net.restart = "none";
+        net.restartTries = 0;
         this.app.debug(`${net.id}: Zigbee2MQTT restarts to check availability`);
       },
       (err: Error) => {
-        if (net.restart === "requested") net.restart = "needed";
+        if (net.restart === "requested") {
+          net.restart = "needed";
+          this.retryRestartLater(net);
+        }
         if (this.client === undefined) return;
         this.app.error(
           `${net.id}: Zigbee2MQTT needs a restart to check availability: ${err.message}`,
         );
       },
     );
+  }
+
+  /**
+   * A restart still needed is asked for again after a while, a few times,
+   * without waiting for the next bridge/info, which an idle Zigbee2MQTT may
+   * not publish. Not while it is offline (its return is the restart) or
+   * after the bridge stopped.
+   */
+  private retryRestartLater(net: NetworkState): void {
+    if (this.options.managed === false || this.client === undefined) return;
+    if (net.restartTries >= RESTART_TRIES) return;
+    net.restartTries++;
+    clearTimeout(net.restartTimer);
+    net.restartTimer = setTimeout(() => {
+      net.restartTimer = undefined;
+      if (this.client === undefined || !this.connected) return;
+      if (net.restart !== "needed" || net.online === false) return;
+      this.restartZ2m(net);
+    }, RESTART_RETRY_MS);
+    net.restartTimer.unref?.();
   }
 
   private basePathFor(
@@ -1002,10 +1099,16 @@ export class ZigbeeBridge {
   }
 
   private updateDevices(net: NetworkState, devices: Z2mDevice[]): void {
-    const before = new Set<string>();
+    const previousIeee = new Map(
+      [...net.devices].map(([name, entry]) => [
+        name,
+        entry.device.ieee_address,
+      ]),
+    );
+    const before = new Map<string, string>();
     for (const [path, target] of this.paths) {
       if (target.network !== net) continue;
-      before.add(path);
+      before.set(path, target.entry.device.ieee_address);
       this.paths.delete(path);
     }
     net.devices.clear();
@@ -1044,9 +1147,15 @@ export class ZigbeeBridge {
         updates: [{ $source: this.source(net), meta }],
       });
     }
-    // Paths that no device serves any more (renamed, removed, disabled)
-    // would keep their last value for good, as they never time out.
-    const gone = [...before].filter((path) => !this.paths.has(path));
+    // Paths that no device serves any more (renamed, removed, disabled), or
+    // that another device serves now, would keep the last value for good,
+    // as they never time out.
+    const gone = [...before]
+      .filter(
+        ([path, ieee]) =>
+          this.paths.get(path)?.entry.device.ieee_address !== ieee,
+      )
+      .map(([path]) => path);
     if (gone.length > 0) {
       this.app.handleMessage(PLUGIN_ID, {
         updates: [
@@ -1058,15 +1167,53 @@ export class ZigbeeBridge {
         ],
       });
     }
+    this.forgetOtherDevices(net, previousIeee);
+    const release = net.awaitingList ? [...net.releaseAfterList] : [];
+    net.awaitingList = false;
+    net.afterGap.clear();
+    net.releaseAfterList.clear();
     for (const [name, entry] of net.devices) {
-      const state = net.earlyState.get(name);
+      const early = net.earlyState.get(name);
       net.earlyState.delete(name);
       if (!entry.enabled) continue;
       // Availability can arrive before the device list.
-      if (net.offline.has(name)) this.emitEmpty(net, entry);
-      else if (state !== undefined) this.emitState(net, entry, state);
+      if (net.offline.has(name)) {
+        this.emitEmpty(net, entry);
+        continue;
+      }
+      // A state released after the gap gives way to one that came later.
+      const held = release.includes(name) ? net.held.get(name) : undefined;
+      if (release.includes(name)) net.held.delete(name);
+      const state = early ?? held;
+      if (state !== undefined) this.emitState(net, entry, state);
     }
     this.options.onChange?.();
+  }
+
+  /**
+   * What is kept per friendly name (offline mark, held state, newest
+   * last_seen) belongs to the device that had the name. It goes with a
+   * device that left the list, or whose name another device now has.
+   */
+  private forgetOtherDevices(
+    net: NetworkState,
+    previousIeee: Map<string, string>,
+  ): void {
+    const names = new Set([
+      ...net.offline,
+      ...net.held.keys(),
+      ...net.lastSeen.keys(),
+    ]);
+    for (const name of names) {
+      const now = net.devices.get(name)?.device.ieee_address;
+      const was = previousIeee.get(name);
+      if (now !== undefined && (was === undefined || was === now)) continue;
+      // Replayed after an MQTT gap, it is the current owner's.
+      if (now !== undefined && net.afterGap.has(name)) continue;
+      net.offline.delete(name);
+      net.held.delete(name);
+      net.lastSeen.delete(name);
+    }
   }
 
   private emitState(

@@ -237,7 +237,9 @@ Values are emptied instead when:
 - no device serves the path any more: after a rename, or when a device is
   removed or disabled;
 - the plugin stops, for example to apply new settings. Its next start fills
-  the paths again right away from the retained states.
+  the paths again right away from the retained states; a device whose state
+  is not retained (`retain: false` in its own options) fills them with its
+  next report.
 
 While Zigbee2MQTT itself is down, the paths keep their last values, with
 the time each was reported.

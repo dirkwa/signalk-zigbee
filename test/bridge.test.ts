@@ -850,6 +850,131 @@ describe("ZigbeeBridge", () => {
       expect(mqtt.published).toEqual([]);
     });
 
+    it("asks again for a failed restart after a while, a few times", async () => {
+      vi.useFakeTimers();
+      try {
+        makeBridge();
+        mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+        mqtt.deliver(`${BASE}/bridge/info`, {
+          config: { availability: { enabled: false } },
+        });
+        const answerLast = (body: Record<string, unknown>) => {
+          const request = mqtt.published.at(-1)!;
+          const name = request.topic.slice(`${BASE}/bridge/request/`.length);
+          const { transaction } = JSON.parse(request.message) as {
+            transaction: string;
+          };
+          mqtt.deliver(`${BASE}/bridge/response/${name}`, {
+            ...body,
+            transaction,
+          });
+        };
+        const restarts = () =>
+          mqtt.published.filter((m) => m.topic.endsWith("/request/restart"))
+            .length;
+        answerLast({ status: "ok", data: { restart_required: true } });
+        await vi.advanceTimersByTimeAsync(0);
+        for (let i = 1; i <= 6; i++) {
+          expect(restarts()).toBe(i);
+          answerLast({ status: "error", error: "busy" });
+          await vi.advanceTimersByTimeAsync(30_000);
+        }
+        // Five timed retries, then it waits for the next bridge/info.
+        expect(restarts()).toBe(6);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("retries the restart on a timer only while it may, and not after stop", async () => {
+      vi.useFakeTimers();
+      try {
+        makeBridge([], 20);
+        mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+        mqtt.deliver(`${BASE}/bridge/info`, {
+          config: { availability: { enabled: false } },
+        });
+        // No answer: Zigbee2MQTT may have saved availability anyway.
+        await vi.advanceTimersByTimeAsync(20);
+        const restarts = () =>
+          mqtt.published.filter((m) => m.topic.endsWith("/request/restart"))
+            .length;
+        // Offline when the timer fires: its return will be the restart.
+        mqtt.deliver(`${BASE}/bridge/state`, { state: "offline" });
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(restarts()).toBe(0);
+        // A restart request in flight when the bridge stops schedules nothing.
+        mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+        mqtt.deliver(`${BASE}/bridge/info`, {
+          config: { availability: { enabled: true } },
+          restart_required: true,
+        });
+        expect(restarts()).toBe(0);
+        await bridge.stop();
+        await vi.advanceTimersByTimeAsync(5 * 30_000);
+        expect(restarts()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("schedules no timed restart for an external Zigbee2MQTT", async () => {
+      vi.useFakeTimers();
+      try {
+        bridge = new ZigbeeBridge(app, {
+          url: "mqtt://127.0.0.1:1883",
+          networks: [{ id: "main", baseTopic: BASE }],
+          pathTemplate: "zigbee.{network}.{name}",
+          overrides: [],
+          connect: () => mqtt,
+          managed: false,
+          requestTimeoutMs: 20,
+        });
+        bridge.start();
+        mqtt.emit("connect");
+        mqtt.deliver(`${BASE}/bridge/info`, {
+          config: { availability: { enabled: false } },
+        });
+        await vi.advanceTimersByTimeAsync(5 * 30_000);
+        expect(
+          mqtt.published.filter((m) => m.topic.endsWith("/request/restart")),
+        ).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps a needed restart across an MQTT reconnect of Zigbee2MQTT", async () => {
+      makeBridge();
+      const info = { config: { availability: { enabled: false } } };
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      mqtt.deliver(`${BASE}/bridge/info`, { ...info, restart_required: false });
+      const answerLast = (body: Record<string, unknown>) => {
+        const request = mqtt.published.at(-1)!;
+        const name = request.topic.slice(`${BASE}/bridge/request/`.length);
+        const { transaction } = JSON.parse(request.message) as {
+          transaction: string;
+        };
+        mqtt.deliver(`${BASE}/bridge/response/${name}`, {
+          ...body,
+          transaction,
+        });
+      };
+      const restarts = () =>
+        mqtt.published.filter((m) => m.topic.endsWith("/request/restart"))
+          .length;
+      answerLast({ status: "ok", data: { restart_required: true } });
+      await Promise.resolve();
+      answerLast({ status: "error", error: "busy" });
+      await Promise.resolve();
+      expect(restarts()).toBe(1);
+      // Zigbee2MQTT's MQTT connection drops and comes back: same process.
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "offline" });
+      mqtt.deliver(`${BASE}/bridge/state`, { state: "online" });
+      mqtt.deliver(`${BASE}/bridge/info`, { ...info, restart_required: true });
+      expect(restarts()).toBe(2);
+    });
+
     it("does not restart Zigbee2MQTT when the options need no restart", async () => {
       makeBridge();
       mqtt.deliver(`${BASE}/bridge/info`, {
@@ -999,12 +1124,126 @@ describe("ZigbeeBridge", () => {
         last_seen: "2026-12-07T10:30:00.000Z",
       });
       expect(lastValue(PATH)).toBeNull();
+      // The retained device list is replayed too.
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
       // A report after the replay is judged against the replayed one.
       mqtt.deliver(`${BASE}/Salon`, {
         temperature: 23,
         last_seen: "2026-12-07T11:00:00.000Z",
       });
       expect(lastValue(PATH)).toBeCloseTo(296.15, 6);
+    });
+
+    it("does not give a held state to another device that took the name", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        sensor("Salon", "0x0000000000000001"),
+      ]);
+      mqtt.deliver(`${BASE}/Salon/availability`, { state: "offline" });
+      mqtt.deliver(`${BASE}/Salon`, { temperature: 20 });
+      mqtt.emit("close");
+      mqtt.emit("connect");
+      // Another sensor got the name while MQTT was down.
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        sensor("Salon", "0x0000000000000002"),
+      ]);
+      mqtt.deliver(`${BASE}/Salon/availability`, { state: "online" });
+      expect(lastValue(PATH)).toBeNull();
+    });
+
+    it("waits for the device list after an MQTT gap before releasing", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        sensor("Salon", "0x0000000000000001"),
+      ]);
+      mqtt.deliver(`${BASE}/Salon/availability`, { state: "offline" });
+      mqtt.deliver(`${BASE}/Salon`, { temperature: 20 });
+      mqtt.emit("close");
+      mqtt.emit("connect");
+      // Another device has the name now; its "online" comes before the list.
+      mqtt.deliver(`${BASE}/Salon/availability`, { state: "online" });
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        sensor("Salon", "0x0000000000000002"),
+      ]);
+      expect(lastValue(PATH)).toBeNull();
+    });
+
+    it("keeps what the new owner of a name sent before the list", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        sensor("Salon", "0x0000000000000001"),
+      ]);
+      mqtt.deliver(`${BASE}/Salon/availability`, { state: "offline" });
+      mqtt.deliver(`${BASE}/Salon`, { temperature: 20 });
+      mqtt.emit("close");
+      mqtt.emit("connect");
+      mqtt.deliver(`${BASE}/Salon`, { temperature: 25 });
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        sensor("Salon", "0x0000000000000002"),
+      ]);
+      mqtt.deliver(`${BASE}/Salon/availability`, { state: "online" });
+      expect(lastValue(PATH)).toBeCloseTo(298.15, 6);
+    });
+
+    it("does not let a held state overwrite a newer report after a gap", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+      mqtt.deliver(`${BASE}/Salon/availability`, { state: "offline" });
+      mqtt.deliver(`${BASE}/Salon`, { temperature: 20 });
+      mqtt.emit("close");
+      mqtt.emit("connect");
+      mqtt.deliver(`${BASE}/Salon/availability`, { state: "online" });
+      mqtt.deliver(`${BASE}/Salon`, { temperature: 25 });
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+      expect(lastValue(PATH)).toBeCloseTo(298.15, 6);
+    });
+
+    it("empties a path that another device serves after a gap", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        sensor("Salon", "0x0000000000000001"),
+      ]);
+      mqtt.deliver(`${BASE}/Salon`, { temperature: 20 });
+      mqtt.emit("close");
+      mqtt.emit("connect");
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        sensor("Salon", "0x0000000000000002"),
+      ]);
+      expect(lastValue(PATH)).toBeNull();
+    });
+
+    it("does not let unlisted names push out held states of listed devices", () => {
+      makeBridge();
+      const many = Array.from({ length: 300 }, (_, i) =>
+        sensor(`S${String(i)}`, `0x${i.toString(16).padStart(16, "0")}`),
+      );
+      mqtt.deliver(`${BASE}/bridge/devices`, many);
+      for (let i = 0; i < 300; i++) {
+        mqtt.deliver(`${BASE}/S${String(i)}/availability`, {
+          state: "offline",
+        });
+        mqtt.deliver(`${BASE}/S${String(i)}`, { temperature: 20 });
+      }
+      mqtt.deliver(`${BASE}/Group1/availability`, { state: "offline" });
+      mqtt.deliver(`${BASE}/Group1`, { state: "ON" });
+      mqtt.deliver(`${BASE}/S0/availability`, { state: "online" });
+      expect(lastValue("zigbee.main.s0.temperature")).toBeCloseTo(293.15, 6);
+    });
+
+    it("holds the states of many listed offline devices", () => {
+      makeBridge();
+      const many = Array.from({ length: 300 }, (_, i) =>
+        sensor(`S${String(i)}`, `0x${i.toString(16).padStart(16, "0")}`),
+      );
+      mqtt.deliver(`${BASE}/bridge/devices`, many);
+      for (let i = 0; i < 300; i++) {
+        mqtt.deliver(`${BASE}/S${String(i)}/availability`, {
+          state: "offline",
+        });
+        mqtt.deliver(`${BASE}/S${String(i)}`, { temperature: 20 });
+      }
+      mqtt.deliver(`${BASE}/S0/availability`, { state: "online" });
+      expect(lastValue("zigbee.main.s0.temperature")).toBeCloseTo(293.15, 6);
     });
 
     it("drops what it held for a device whose availability topic was cleared", () => {
