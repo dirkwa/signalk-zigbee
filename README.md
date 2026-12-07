@@ -93,9 +93,11 @@ Otherwise: Server → Plugin Config → Zigbee (Zigbee2MQTT). Add one entry unde
 
 The default image for espOS coordinators is the patched
 `ghcr.io/tostmann/zigbee2mqtt-esp32`: it has longer timeouts for the TCP link
-and supports coordinator backup and restore. The official
-`ghcr.io/koenkk/zigbee2mqtt` image also works with espOS coordinators and can
-be chosen per network.
+and supports coordinator backup and restore. It is published only as
+`latest` and `sha-*` tags, so the plugin pins one `sha-*` build and moves to
+a newer one with a plugin release, as it does for the official image. The
+official `ghcr.io/koenkk/zigbee2mqtt` image also works with espOS
+coordinators and can be chosen per network.
 
 An espOS coordinator accepts a single TCP connection, which Zigbee2MQTT
 holds. The plugin therefore never connects to it itself: it finds the

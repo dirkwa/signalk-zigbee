@@ -22,7 +22,15 @@ export const Z2M_OFFICIAL_DEFAULT_TAG = "2.14.2";
  * and `sha-*` tags only.
  */
 export const Z2M_ESPOS_IMAGE = "ghcr.io/tostmann/zigbee2mqtt-esp32";
-export const Z2M_ESPOS_DEFAULT_TAG = "latest";
+/**
+ * A fixed build, bumped on purpose with a plugin release: `latest` gives
+ * every new install, or a pull after the image was pruned, whatever
+ * upstream pushed last. This build (Zigbee2MQTT 2.14.2, commit 23b988c,
+ * built 2026-10-06) is what `latest` pointed to on 2026-12-07.
+ */
+export const Z2M_ESPOS_DEFAULT_TAG = "sha-23b988c";
+/** The Zigbee2MQTT release in `Z2M_ESPOS_DEFAULT_TAG`, for the settings. */
+const Z2M_ESPOS_DEFAULT_VERSION = "2.14.2";
 
 /** TCP port an espOS Zigbee coordinator serves the ZBOSS NCP protocol on. */
 export const ESPOS_COORDINATOR_PORT = 6638;
@@ -335,7 +343,7 @@ export const CONFIG_SCHEMA = {
           imageTag: {
             type: "string",
             title: "Image tag",
-            description: `Empty: ${Z2M_OFFICIAL_DEFAULT_TAG} for the official image, ${Z2M_ESPOS_DEFAULT_TAG} for the espOS image.`,
+            description: `Empty: ${Z2M_OFFICIAL_DEFAULT_TAG} for the official image, ${Z2M_ESPOS_DEFAULT_TAG} (Zigbee2MQTT ${Z2M_ESPOS_DEFAULT_VERSION}) for the espOS image.`,
           },
           channel: {
             type: "integer",
