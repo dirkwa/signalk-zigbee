@@ -305,12 +305,16 @@ function remember<T>(
   keep: (key: string) => boolean = () => false,
 ): void {
   map.delete(name);
-  if (!keep(name) && map.size >= MAX_EARLY_STATES) {
+  if (!keep(name)) {
+    // Only the names that are not kept count against the cap.
+    let others = 0;
+    let oldest: string | undefined;
     for (const key of map.keys()) {
       if (keep(key)) continue;
-      map.delete(key);
-      break;
+      oldest ??= key;
+      others++;
     }
+    if (others >= MAX_EARLY_STATES && oldest !== undefined) map.delete(oldest);
   }
   map.set(name, value);
 }

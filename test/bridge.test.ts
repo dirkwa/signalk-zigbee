@@ -1230,6 +1230,32 @@ describe("ZigbeeBridge", () => {
       expect(lastValue("zigbee.main.s0.temperature")).toBeCloseTo(293.15, 6);
     });
 
+    it("counts only unlisted names against the cap", () => {
+      makeBridge();
+      const listed = Array.from({ length: 256 }, (_, i) =>
+        sensor(`S${String(i)}`, `0x${i.toString(16).padStart(16, "0")}`),
+      );
+      mqtt.deliver(`${BASE}/bridge/devices`, listed);
+      for (let i = 0; i < 256; i++) {
+        mqtt.deliver(`${BASE}/S${String(i)}/availability`, {
+          state: "offline",
+        });
+        mqtt.deliver(`${BASE}/S${String(i)}`, { temperature: 20 });
+      }
+      // Two devices not listed yet go offline and report.
+      for (const name of ["New1", "New2"]) {
+        mqtt.deliver(`${BASE}/${name}/availability`, { state: "offline" });
+        mqtt.deliver(`${BASE}/${name}`, { temperature: 21 });
+      }
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        ...listed,
+        sensor("New1", "0x00000000000a0001"),
+        sensor("New2", "0x00000000000a0002"),
+      ]);
+      mqtt.deliver(`${BASE}/New1/availability`, { state: "online" });
+      expect(lastValue("zigbee.main.new1.temperature")).toBeCloseTo(294.15, 6);
+    });
+
     it("holds the states of many listed offline devices", () => {
       makeBridge();
       const many = Array.from({ length: 300 }, (_, i) =>
