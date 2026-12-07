@@ -466,6 +466,7 @@ export class ZigbeeRunner {
       pathTemplate: settings.pathTemplate,
       overrides: settings.devices,
       onChange: () => this.report(),
+      managed: settings.manageContainers,
     });
     this.bridge.start();
   }

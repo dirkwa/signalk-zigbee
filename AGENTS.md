@@ -46,8 +46,15 @@ coordinator is its own Zigbee network; networks are never merged.
 - Settings the plugin owns reach Zigbee2MQTT as `ZIGBEE2MQTT_CONFIG_*`
   environment overrides. `configuration.yaml` is seeded once and then belongs
   to Zigbee2MQTT and its web interface. Object-valued overrides replace the
-  whole object, so `device_options.retain` and `advanced.last_seen` are set
-  through `bridge/request/options` instead.
+  whole object, so `device_options.retain`, `advanced.last_seen` and
+  `availability` are set through `bridge/request/options` instead, and
+  seeded in a new network's `configuration.yaml`. Availability needs a
+  Zigbee2MQTT restart, which the bridge asks for only for a Zigbee2MQTT the
+  plugin runs.
+- Every path is an event path (`meta.updateContract: "event"`), so
+  signalk-server never times it out: the plugin empties paths itself, on
+  Zigbee2MQTT availability, for paths no device serves any more, and for
+  all of them when the bridge stops.
 - Mosquitto runs as the image's uid 1883 with the data directory bound over
   the image's `VOLUME` paths. signalk-container counts anonymous volumes as
   drift and would recreate the broker on every start; running as root would

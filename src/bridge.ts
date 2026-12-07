@@ -72,6 +72,11 @@ export interface BridgeOptions {
   onChange?: () => void;
   /** How long to wait for Zigbee2MQTT to answer a bridge request. */
   requestTimeoutMs?: number;
+  /**
+   * Whether the plugin runs this Zigbee2MQTT. Only then does it restart
+   * Zigbee2MQTT on its own; a Zigbee2MQTT run elsewhere may serve others.
+   */
+  managed?: boolean;
 }
 
 /** A refused request, with the HTTP status that describes it. */
@@ -151,10 +156,25 @@ interface NetworkState extends BridgeNetwork {
    * last state can beat bridge/devices.
    */
   earlyState: Map<string, ReportedState>;
-  /** Whether the retain/last_seen options were already requested. */
+  /** Whether the retain, last_seen and availability options were checked. */
   optionsRequested: boolean;
   /** When pairing closes (ms since the epoch), from bridge/info. */
   pairingEnd: number | undefined;
+  /**
+   * Friendly names Zigbee2MQTT's availability check reports offline. Kept
+   * apart from the device entries, which every bridge/devices rebuilds.
+   */
+  offline: Set<string>;
+  /**
+   * The latest state of an offline device, by friendly name, held until
+   * availability says it is back: a device that returned while MQTT was
+   * down can have its new state replayed before its `online`.
+   */
+  held: Map<string, ReportedState>;
+  /** The newest last_seen of each device so far (ms since the epoch). */
+  lastSeen: Map<string, number>;
+  /** Whether Zigbee2MQTT still has to restart for availability to start. */
+  restart: "none" | "needed" | "requested";
 }
 
 interface ReportedState {
@@ -183,7 +203,8 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_EARLY_STATES = 256;
 /** Zigbee2MQTT echoes this field in the matching bridge/response. */
 const TRANSACTION_BYTES = 6;
-const DEVICE_TOPIC_SUFFIXES = ["/set", "/get", "/availability"];
+const AVAILABILITY_SUFFIX = "/availability";
+const DEVICE_TOPIC_SUFFIXES = ["/set", "/get"];
 /** How far back restarts and adapter disconnects are counted. */
 export const RECENT_MS = 10 * 60_000;
 /**
@@ -255,10 +276,46 @@ function countRecent(times: number[], now = monotonic()): number {
 }
 
 /**
- * Zigbee2MQTT's last_seen (ISO_8601, ISO_8601_local or epoch ms) when
- * present, so a retained state keeps the time it was really reported.
+ * Keeps the newest entry per device in insertion order, dropping the oldest
+ * past `MAX_EARLY_STATES` (topics that never become devices, like groups).
  */
-function reportedAt(body: Record<string, unknown>): string {
+function remember<T>(map: Map<string, T>, name: string, value: T): void {
+  map.delete(name);
+  if (map.size >= MAX_EARLY_STATES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(name, value);
+}
+
+/**
+ * Whether Zigbee2MQTT's `availability` setting is on: an object with
+ * `enabled` in 2.x, `true` or an options object in 1.x.
+ */
+export function availabilityEnabled(setting: unknown): boolean {
+  if (setting === true) return true;
+  if (typeof setting !== "object" || setting === null) return false;
+  const enabled = (setting as { enabled?: unknown }).enabled;
+  return enabled === undefined ? true : enabled === true;
+}
+
+/**
+ * Zigbee2MQTT's availability payload: `{"state":"online"}` in 2.x, a bare
+ * `online`/`offline` with the legacy payload. Undefined for anything else.
+ */
+export function availabilityState(payload: Buffer): boolean | undefined {
+  const body = jsonPayload(payload);
+  const state =
+    typeof body === "object" && body !== null
+      ? (body as { state?: unknown }).state
+      : payload.toString("utf8");
+  if (state === "online") return true;
+  if (state === "offline") return false;
+  return undefined;
+}
+
+/** Zigbee2MQTT's last_seen in ms since the epoch, when the state has one. */
+function lastSeenMs(body: Record<string, unknown>): number | undefined {
   const seen = body.last_seen;
   const ms =
     typeof seen === "number"
@@ -266,7 +323,15 @@ function reportedAt(body: Record<string, unknown>): string {
       : typeof seen === "string"
         ? Date.parse(seen)
         : Number.NaN;
-  const date = new Date(Number.isFinite(ms) ? ms : Date.now());
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/**
+ * Zigbee2MQTT's last_seen (ISO_8601, ISO_8601_local or epoch ms) when
+ * present, so a retained state keeps the time it was really reported.
+ */
+function reportedAt(body: Record<string, unknown>): string {
+  const date = new Date(lastSeenMs(body) ?? Date.now());
   return Number.isNaN(date.getTime())
     ? new Date().toISOString()
     : date.toISOString();
@@ -331,6 +396,10 @@ export class ZigbeeBridge {
         earlyState: new Map(),
         optionsRequested: false,
         pairingEnd: undefined,
+        offline: new Set(),
+        held: new Map(),
+        lastSeen: new Map(),
+        restart: "none",
       });
     }
   }
@@ -368,6 +437,9 @@ export class ZigbeeBridge {
         net.offlineSince = undefined;
         // What happens while the bridge cannot see has no known reason.
         net.offlineReason = undefined;
+        // Nor can a report from before the gap tell a later one apart from
+        // what was missed: freshness is judged again from the replay on.
+        net.lastSeen.clear();
       }
       this.options.onChange?.();
     });
@@ -378,6 +450,11 @@ export class ZigbeeBridge {
   }
 
   async stop(): Promise<void> {
+    // Event paths never time out, so nobody else would empty them once the
+    // plugin stops; a restart fills them again from the retained states.
+    // A settings change can move or drop paths, which a new bridge would
+    // not know of.
+    this.emptyAll();
     const client = this.client;
     this.client = undefined;
     this.connected = false;
@@ -390,6 +467,28 @@ export class ZigbeeBridge {
     }
     if (client === undefined) return;
     await new Promise<void>((resolve) => client.end(true, resolve));
+  }
+
+  /** Empties every path this bridge serves, one delta per network. */
+  private emptyAll(): void {
+    const byNetwork = new Map<NetworkState, string[]>();
+    for (const [path, target] of this.paths) {
+      const list = byNetwork.get(target.network) ?? [];
+      list.push(path);
+      byNetwork.set(target.network, list);
+    }
+    const timestamp = new Date().toISOString();
+    for (const [net, paths] of byNetwork) {
+      this.app.handleMessage(PLUGIN_ID, {
+        updates: [
+          {
+            $source: this.source(net),
+            timestamp,
+            values: paths.map((path) => ({ path, value: null })),
+          },
+        ],
+      });
+    }
   }
 
   status(): NetworkStatus[] {
@@ -587,6 +686,8 @@ export class ZigbeeBridge {
         if (net.online === false && net.offlineSince !== undefined) {
           this.noteRecent(net.restarts);
         }
+        // Any return from offline is a new run, which checks availability.
+        if (net.online === false) net.restart = "none";
         net.offlineSince = undefined;
       } else if (online === false) {
         // Only a transition the bridge saw has a time and a reason.
@@ -625,26 +726,65 @@ export class ZigbeeBridge {
       return;
     }
     if (rest.startsWith("bridge/")) return;
+    if (rest.endsWith(AVAILABILITY_SUFFIX)) {
+      const name = rest.slice(0, -AVAILABILITY_SUFFIX.length);
+      if (payload.length === 0) {
+        // An empty retained message clears the topic, e.g. after a rename:
+        // the device is no longer known as offline, and what was held for
+        // it while it was is no report from it.
+        net.offline.delete(name);
+        net.held.delete(name);
+        return;
+      }
+      const online = availabilityState(payload);
+      if (online !== undefined) this.onAvailability(net, name, online);
+      return;
+    }
     if (DEVICE_TOPIC_SUFFIXES.some((suffix) => rest.endsWith(suffix))) return;
 
     const body = jsonPayload(payload);
     if (typeof body !== "object" || body === null) {
       // An empty retained message clears the topic, e.g. after a rename.
       net.earlyState.delete(rest);
+      net.held.delete(rest);
       return;
     }
     const state: ReportedState = {
       body: body as Record<string, unknown>,
       timestamp: reportedAt(body as Record<string, unknown>),
     };
-    const entry = net.devices.get(rest);
-    if (entry === undefined) {
-      net.earlyState.delete(rest);
-      if (net.earlyState.size >= MAX_EARLY_STATES) {
-        const oldest = net.earlyState.keys().next().value;
-        if (oldest !== undefined) net.earlyState.delete(oldest);
+    // An offline device's state waits until the device is back. Being
+    // published proves nothing: on start, Zigbee2MQTT publishes every
+    // device's cached state after marking the quiet ones offline. A report
+    // newer than any seen from the device does, even with availability
+    // switched off for it, when no "online" would come; otherwise its
+    // "online" releases the held state.
+    const seen = lastSeenMs(body as Record<string, unknown>);
+    const newest = net.lastSeen.get(rest);
+    if (seen !== undefined) {
+      remember(net.lastSeen, rest, Math.max(seen, newest ?? seen));
+    }
+    if (net.offline.has(rest)) {
+      const fresh = seen !== undefined && newest !== undefined && seen > newest;
+      if (!fresh) {
+        remember(net.held, rest, state);
+        return;
       }
-      net.earlyState.set(rest, state);
+      net.offline.delete(rest);
+      net.held.delete(rest);
+    }
+    this.deliverState(net, rest, state);
+  }
+
+  /** Emits a device's state, or keeps it until the device list names it. */
+  private deliverState(
+    net: NetworkState,
+    name: string,
+    state: ReportedState,
+  ): void {
+    const entry = net.devices.get(name);
+    if (entry === undefined) {
+      remember(net.earlyState, name, state);
       return;
     }
     if (entry.enabled) this.emitState(net, entry, state);
@@ -698,12 +838,63 @@ export class ZigbeeBridge {
   }
 
   /**
+   * With availability on, Zigbee2MQTT marks a device offline once it missed
+   * its check-ins (25 h for battery devices, 10 min for mains devices by
+   * default). Its paths then go empty, as the paths never time out on their
+   * own; they fill again with its next report, or with the state held for it
+   * when availability says it is back.
+   */
+  private onAvailability(
+    net: NetworkState,
+    name: string,
+    online: boolean,
+  ): void {
+    if (online) {
+      net.offline.delete(name);
+      const held = net.held.get(name);
+      net.held.delete(name);
+      if (held !== undefined) this.deliverState(net, name, held);
+      return;
+    }
+    net.offline.add(name);
+    const early = net.earlyState.get(name);
+    net.earlyState.delete(name);
+    if (early !== undefined) remember(net.held, name, early);
+    const entry = net.devices.get(name);
+    if (entry?.enabled) this.emitEmpty(net, entry);
+  }
+
+  /** Clears every path of a device, now. */
+  private emitEmpty(net: NetworkState, entry: DeviceEntry): void {
+    if (entry.mappings.length === 0) return;
+    this.app.handleMessage(PLUGIN_ID, {
+      updates: [
+        {
+          $source: this.source(net),
+          timestamp: new Date().toISOString(),
+          values: entry.mappings.map((m) => ({ path: m.path, value: null })),
+        },
+      ],
+    });
+  }
+
+  /**
    * Zigbee2MQTT does not retain device state by default, so after a
    * Signal K restart a sensor's paths would stay empty until it reports
    * again, which can take an hour. Retained state plus last_seen gives the
    * last values back right away, with the time they were reported.
+   * Availability empties the paths of a device that is gone, since the
+   * paths never time out on their own. It starts with the next run of
+   * Zigbee2MQTT, so a managed Zigbee2MQTT is restarted once for it.
    */
   private ensureOptions(net: NetworkState, info: unknown): void {
+    // bridge/info says whether the running Zigbee2MQTT still waits for a
+    // restart. A restart that could not be asked for is retried while it
+    // does; once it does not, the restart has happened.
+    const required = (info as { restart_required?: unknown } | undefined)
+      ?.restart_required;
+    if (required === false && net.restart === "needed") net.restart = "none";
+    if (net.restart === "needed" && net.online !== false) this.restartZ2m(net);
     // A retained bridge/info outlives the run that published it; ask the
     // next run, whose bridge/info comes once it is online.
     if (net.optionsRequested || net.online === false) return;
@@ -713,6 +904,7 @@ export class ZigbeeBridge {
             config?: {
               device_options?: { retain?: unknown };
               advanced?: { last_seen?: unknown };
+              availability?: unknown;
             };
           }
         | undefined
@@ -726,20 +918,67 @@ export class ZigbeeBridge {
     if (typeof lastSeen !== "string" || lastSeen === "disable") {
       options.advanced = { last_seen: "ISO_8601" };
     }
-    if (Object.keys(options).length === 0) return;
+    if (!availabilityEnabled(config.availability)) {
+      options.availability = { enabled: true };
+    }
+    // Checked once per plugin start, as the README says: a setting the
+    // user switches off later stays off until the next start.
     net.optionsRequested = true;
+    if (Object.keys(options).length === 0) return;
     this.request(net, "options", { options }).then(
-      () =>
+      (data) => {
         this.app.debug(
-          `${net.id}: Zigbee2MQTT now retains device state with last_seen`,
-        ),
+          `${net.id}: set Zigbee2MQTT's options ${Object.keys(options).join(", ")}`,
+        );
+        // Zigbee2MQTT's restart_required stays set for its whole run, so
+        // it only says something when availability was just switched on.
+        const restart = (data as { restart_required?: unknown } | undefined)
+          ?.restart_required;
+        if (options.availability === undefined || restart !== true) return;
+        if (this.options.managed === false) {
+          this.app.debug(
+            `${net.id}: Zigbee2MQTT checks availability after its next restart`,
+          );
+          return;
+        }
+        net.restart = "needed";
+        this.restartZ2m(net);
+      },
       (err: Error) => {
         // Let the next bridge/info try again. It is retained, so an MQTT
         // reconnect or a Zigbee2MQTT restart delivers one.
         net.optionsRequested = false;
+        // Without an answer, Zigbee2MQTT may have saved availability all
+        // the same; the retry would then not ask for it, nor restart.
+        const unanswered =
+          err instanceof BridgeRequestError && err.statusCode === 504;
+        if (
+          unanswered &&
+          options.availability !== undefined &&
+          this.options.managed !== false
+        ) {
+          net.restart = "needed";
+        }
         if (this.client === undefined) return;
         this.app.error(
-          `${net.id}: could not enable retained device state: ${err.message}`,
+          `${net.id}: could not set Zigbee2MQTT's options: ${err.message}`,
+        );
+      },
+    );
+  }
+
+  private restartZ2m(net: NetworkState): void {
+    net.restart = "requested";
+    this.request(net, "restart", {}).then(
+      () => {
+        net.restart = "none";
+        this.app.debug(`${net.id}: Zigbee2MQTT restarts to check availability`);
+      },
+      (err: Error) => {
+        if (net.restart === "requested") net.restart = "needed";
+        if (this.client === undefined) return;
+        this.app.error(
+          `${net.id}: Zigbee2MQTT needs a restart to check availability: ${err.message}`,
         );
       },
     );
@@ -763,8 +1002,11 @@ export class ZigbeeBridge {
   }
 
   private updateDevices(net: NetworkState, devices: Z2mDevice[]): void {
+    const before = new Set<string>();
     for (const [path, target] of this.paths) {
-      if (target.network === net) this.paths.delete(path);
+      if (target.network !== net) continue;
+      before.add(path);
+      this.paths.delete(path);
     }
     net.devices.clear();
 
@@ -802,11 +1044,27 @@ export class ZigbeeBridge {
         updates: [{ $source: this.source(net), meta }],
       });
     }
+    // Paths that no device serves any more (renamed, removed, disabled)
+    // would keep their last value for good, as they never time out.
+    const gone = [...before].filter((path) => !this.paths.has(path));
+    if (gone.length > 0) {
+      this.app.handleMessage(PLUGIN_ID, {
+        updates: [
+          {
+            $source: this.source(net),
+            timestamp: new Date().toISOString(),
+            values: gone.map((path) => ({ path, value: null })),
+          },
+        ],
+      });
+    }
     for (const [name, entry] of net.devices) {
       const state = net.earlyState.get(name);
-      if (state === undefined) continue;
       net.earlyState.delete(name);
-      if (entry.enabled) this.emitState(net, entry, state);
+      if (!entry.enabled) continue;
+      // Availability can arrive before the device list.
+      if (net.offline.has(name)) this.emitEmpty(net, entry);
+      else if (state !== undefined) this.emitState(net, entry, state);
     }
     this.options.onChange?.();
   }

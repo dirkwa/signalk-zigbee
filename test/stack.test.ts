@@ -131,6 +131,9 @@ describe("zigbee2mqtt", () => {
     const file = join(dir, "networks", "main", "configuration.yaml");
     expect(readFileSync(file, "utf8")).toBe(initialZ2mConfig(usbNet!));
     expect(readFileSync(file, "utf8")).toContain("network_key: GENERATE");
+    expect(readFileSync(file, "utf8")).toContain(
+      "availability:\n  enabled: true",
+    );
 
     writeFileSync(file, "version: 5\nadvanced:\n  network_key: [1, 2, 3]\n");
     await ensureZ2mFiles(dir, usbNet!);

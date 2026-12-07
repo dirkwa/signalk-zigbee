@@ -123,7 +123,14 @@ export function initialZ2mConfig(net: NetworkConfig): string {
     "  enabled: false",
     "frontend:",
     "  enabled: true",
+    // What the bridge would otherwise ask for, so a new network does not
+    // restart for availability right after its first start.
+    "availability:",
+    "  enabled: true",
+    "device_options:",
+    "  retain: true",
     "advanced:",
+    "  last_seen: ISO_8601",
     `  channel: ${net.channel}`,
     "  network_key: GENERATE",
     "  pan_id: GENERATE",

@@ -152,7 +152,7 @@ By default a device lands under `zigbee.<network>.<name>`, where `<name>` is
 its Zigbee2MQTT friendly name in camelCase (`TEMP internal` becomes
 `tempInternal`). Rename the device (in the Zigbee
 web app or in Zigbee2MQTT) and the paths follow; values under the old path
-stay in the Data Browser until Signal K restarts. The template is configurable (`{network}`, `{name}`,
+are emptied. The template is configurable (`{network}`, `{name}`,
 `{ieee}`), and **Per-device paths** gives a single device a meaningful place
 by its IEEE address, e.g. `environment.inside.saloon`.
 
@@ -206,11 +206,41 @@ Zigbee2MQTT as environment overrides, so changes you make in the
 Zigbee2MQTT interface are kept. Each network publishes under the MQTT base
 topic `zigbee2mqtt-<id>`.
 
-Two Zigbee2MQTT options are switched on through its options API, because a
-sensor may report only once an hour: `device_options.retain`, so the broker
-keeps each device's last state, and `advanced.last_seen` (ISO 8601), the
-time of the device's last message. After a Signal K restart the paths are
-filled again right away, stamped with that time rather than the restart.
+The plugin switches on three Zigbee2MQTT options through its options API,
+and writes them into the `configuration.yaml` of a new network:
+
+- `device_options.retain`, so the broker keeps each device's last state. A
+  sensor may report only once an hour; after a Signal K restart its paths
+  are filled again right away;
+- `advanced.last_seen` (ISO 8601), the time of the device's last message,
+  which stamps those values with when they were reported rather than the
+  restart;
+- `availability`, so Zigbee2MQTT notices a device that went quiet (below).
+  It starts with Zigbee2MQTT's next run. On an existing network the plugin
+  therefore restarts Zigbee2MQTT once after switching it on, unless
+  Zigbee2MQTT runs elsewhere (**Run Mosquitto and Zigbee2MQTT** off); then
+  it starts with that Zigbee2MQTT's next restart.
+
+Switched off in the Zigbee2MQTT interface, these options are switched on
+again at the next plugin start, availability with another restart.
+
+Zigbee devices report on change, not on a schedule, so every path carries
+`meta.updateContract: "event"`. Signal K's staleness check then leaves a
+quiet value alone instead of emptying it after its default timeout of 60 s.
+Values are emptied instead when:
+
+- Zigbee2MQTT marks the device offline: a battery device after 25 hours
+  without a message, a mains-powered one when Zigbee2MQTT's ping after 10
+  minutes of silence goes unanswered (defaults, both set in the Zigbee2MQTT
+  interface). When it is back, its paths fill with the last state it sent
+  while offline, or else with its next report;
+- no device serves the path any more: after a rename, or when a device is
+  removed or disabled;
+- the plugin stops, for example to apply new settings. Its next start fills
+  the paths again right away from the retained states.
+
+While Zigbee2MQTT itself is down, the paths keep their last values, with
+the time each was reported.
 
 Disabling the plugin stops the containers; re-enabling starts them again
 without a pull. Removing or disabling a network stops its container.
