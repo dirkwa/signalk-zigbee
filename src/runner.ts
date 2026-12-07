@@ -53,11 +53,13 @@ import {
   z2mContainerName,
   Z2M_CONTAINER_PREFIX,
   containerGone,
+  describeDelay,
   exitCheckNeeded,
   isCharacterDevice,
   nextRetryAt,
   recoveryEstablished,
   recreateDeferred,
+  startRetryDelayMs,
   usbCoordinatorProblem,
   type CoordinatorAccess,
 } from "./stack.js";
@@ -66,6 +68,9 @@ import { settledWithin, untilAborted } from "./wait.js";
 function unpluggedMessage(serialPort: string): string {
   return `${serialPort} is unplugged; Zigbee2MQTT starts when it is plugged in`;
 }
+
+/** The note `retryIfFailed` adds to a failed start's message. */
+const RETRY_NOTE = /; trying again in .*$/;
 
 /** Group owning USB serial nodes on Debian-family hosts. */
 const SERIAL_GROUP = "dialout";
@@ -108,6 +113,15 @@ interface NetworkRun {
   exitRetryAt?: number;
   /** The container's first start, which an unplug stop must not overtake. */
   starting?: Promise<unknown>;
+  /** espOS networks: starts that failed in a row. */
+  startFailures?: number;
+  /** espOS networks: the next try of a failed start, while it waits. */
+  startRetry?: ReturnType<typeof setTimeout>;
+  /**
+   * espOS networks: the coordinator address of the last start, kept even
+   * when that start failed before `serialPort` was set.
+   */
+  triedAddress?: string;
 }
 
 export interface NetworkReport {
@@ -748,6 +762,8 @@ export class ZigbeeRunner {
   private async stopWatching(run: NetworkRun): Promise<void> {
     clearInterval(run.exitCheck);
     run.exitCheck = undefined;
+    clearTimeout(run.startRetry);
+    run.startRetry = undefined;
     const done = Promise.all([run.watch?.stop(), run.stickWork]);
     run.watch = undefined;
     if (!(await settledWithin(done, STICK_WORK_STOP_MS))) {
@@ -899,7 +915,11 @@ export class ZigbeeRunner {
       // The lookup can outlive a restart; a newer run owns the phases now.
       if (signal.aborted) return;
       if (address === undefined) {
-        if (run.serialPort === undefined) {
+        if (run.phase === "error" && run.triedAddress !== undefined) {
+          // A hostname whose DNS lookup failed this time: no mDNS
+          // announcement would bring the next try, so keep the timer going.
+          if (run.startRetry === undefined) this.retryIfFailed(run, signal);
+        } else if (run.serialPort === undefined) {
           this.setPhase(
             run.net.id,
             "waiting",
@@ -909,8 +929,52 @@ export class ZigbeeRunner {
         continue;
       }
       if (address === run.serialPort && run.phase === "running") continue;
+      // A failed network waits for its own timer; another network's timer
+      // or an mDNS announcement of the same address does not cut it short.
+      // A new address is tried at once.
+      if (
+        address === run.triedAddress &&
+        run.phase === "error" &&
+        run.startRetry !== undefined
+      ) {
+        continue;
+      }
+      run.triedAddress = address;
       await this.startNetwork(run.net, { serialPort: address }, signal);
+      if (signal.aborted) return;
+      this.retryIfFailed(run, signal);
     }
+  }
+
+  /**
+   * A failed start (an image pull without internet, a manager that was not
+   * ready) is tried again with growing waits, instead of leaving the
+   * network in error until mDNS announces a change or the plugin restarts.
+   */
+  private retryIfFailed(run: NetworkRun, signal: AbortSignal): void {
+    clearTimeout(run.startRetry);
+    run.startRetry = undefined;
+    if (run.phase !== "error") {
+      run.startFailures = 0;
+      return;
+    }
+    run.startFailures = (run.startFailures ?? 0) + 1;
+    const wait = startRetryDelayMs(run.startFailures);
+    const reason = (run.message ?? "start failed").replace(RETRY_NOTE, "");
+    this.setPhase(
+      run.net.id,
+      "error",
+      `${reason}; trying again in ${describeDelay(wait)}`,
+    );
+    const timer = setTimeout(() => {
+      // Cleared first, so this timer's own reconcile is not skipped as
+      // waiting for it.
+      if (run.startRetry === timer) run.startRetry = undefined;
+      if (signal.aborted) return;
+      this.onDiscoveryChange();
+    }, wait);
+    timer.unref?.();
+    run.startRetry = timer;
   }
 
   private async startNetwork(

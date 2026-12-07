@@ -242,6 +242,28 @@ export function exitRetryDelayMs(failures: number, intervalMs: number): number {
   );
 }
 
+/** First wait before trying a failed espOS network start again. */
+export const START_RETRY_MS = 30_000;
+
+/**
+ * Wait before the next try of an espOS network start that failed
+ * `failures` times in a row: 30 s, then doubling, up to
+ * {@link MAX_EXIT_RETRY_MS}.
+ */
+export function startRetryDelayMs(failures: number): number {
+  return Math.min(
+    START_RETRY_MS * 2 ** Math.max(0, failures - 1),
+    MAX_EXIT_RETRY_MS,
+  );
+}
+
+/** A wait as people read it: whole seconds below a minute, else minutes. */
+export function describeDelay(ms: number): string {
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${String(seconds)} s`;
+  return `${String(Math.round(seconds / 60))} min`;
+}
+
 /**
  * When the next recreate may start, counted from when the failed one
  * started: a slow failure (an image pull that timed out) does not stretch

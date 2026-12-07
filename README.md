@@ -104,7 +104,10 @@ holds. The plugin therefore never connects to it itself: it finds the
 coordinator through mDNS (service `_espos-zigbee._tcp`) and restarts
 that network's Zigbee2MQTT when the coordinator announces a new address.
 Coordinators seen on mDNS that no network uses yet are listed in the plugin
-status and in the web app.
+status and in the web app. When Zigbee2MQTT for an espOS network fails to
+start, for example because its image cannot be pulled without internet, the
+plugin tries again after 30 s and then at growing intervals, up to every 15
+minutes, and says when in the status.
 
 Set up each espOS coordinator on one Signal K server only. Every server on
 the LAN sees it on mDNS, and the coordinator lets a newly connecting client
