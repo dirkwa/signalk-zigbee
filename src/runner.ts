@@ -926,17 +926,20 @@ export class ZigbeeRunner {
       return;
     }
     const generation = run.containerGeneration;
-    const { restartCount } = await container.getStateDetail();
-    // Online meanwhile, or the container was replaced: the sample is stale.
+    const { state, restartCount } = await container.getStateDetail();
+    // Online meanwhile, or the container is being or was replaced: stale.
     if (
       signal.aborted ||
       run.containerGeneration !== generation ||
+      run.phase !== "running" ||
       this.networkOnline(run.net.id) === true
     ) {
       return;
     }
     if (restartCount === undefined) {
-      run.noRestartCount = true;
+      // Only a container the manager reports on, without a count, means
+      // the manager cannot count; "missing" and "no-runtime" may pass.
+      if (state === "running" || state === "stopped") run.noRestartCount = true;
       return;
     }
     const before = run.restartCount;

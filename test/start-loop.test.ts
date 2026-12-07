@@ -59,6 +59,16 @@ describe("startErrorFromLogs", () => {
     );
   });
 
+  it("names no cause when the last failed start named none", () => {
+    expect(
+      startErrorFromLogs([
+        ...FAILED_START,
+        "[2026-12-07 09:45:10] error: \tz2m: Failed to start zigbee-herdsman",
+        "[2026-12-07 09:45:10] error: \tz2m: Exiting...",
+      ]),
+    ).toBeUndefined();
+  });
+
   it("takes the error right after Exiting, not a hint logged later", () => {
     expect(
       startErrorFromLogs([
@@ -83,7 +93,7 @@ describe("unstableNote for failed starts", () => {
         startError: link,
       }),
     ).toBe(
-      ", fails to start (3× in 10 min); the coordinator does not answer: is it up, and is another Zigbee2MQTT using it?",
+      ", fails to start (3× in 10 min): Failure send 5; the coordinator does not answer: is it up, and is another Zigbee2MQTT using it?",
     );
     expect(
       unstableNote({
@@ -92,7 +102,7 @@ describe("unstableNote for failed starts", () => {
         failedStarts: 2,
         startError: link,
       }),
-    ).toBe(", fails to start (2× in 10 min)");
+    ).toBe(", fails to start (2× in 10 min): Failure send 5");
     expect(
       unstableNote({ ...base, coordinator: "espos", failedStarts: 1 }),
     ).toBe("");

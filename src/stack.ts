@@ -406,21 +406,28 @@ const ERROR_LINE = /^\[[^\]]*\]\s+error:\s*(.*)$/;
  * start that fails earlier leaves no trace on bridge/logging.
  */
 export function startErrorFromLogs(lines: string[]): string | undefined {
-  // Each start logs "Starting Zigbee2MQTT version"; the cause is that of
-  // the last start that logged an error.
+  // Each start logs "Starting Zigbee2MQTT version". The cause is that of
+  // the last start that logged errors, or none when those errors name
+  // none; a start still under way without errors keeps the one before.
   let cause: string | undefined;
   let afterExit: string | undefined;
   let last: string | undefined;
+  let failed = false;
+  const settle = () => {
+    if (failed) cause = afterExit || last;
+  };
   for (const raw of lines) {
     const line = raw.replace(ANSI_COLOR, "");
     if (STARTING.test(line)) {
-      cause = afterExit || last || cause;
+      settle();
       afterExit = undefined;
       last = undefined;
+      failed = false;
       continue;
     }
     const text = ERROR_LINE.exec(line)?.[1]?.trim();
     if (!text) continue;
+    failed = true;
     if (EXITING.test(text)) {
       // The thrown error follows "Exiting..."; hints may follow it.
       afterExit = "";
@@ -430,11 +437,11 @@ export function startErrorFromLogs(lines: string[]): string | undefined {
     if (afterExit === "") afterExit = text;
     last = text;
   }
-  const found = afterExit || last || cause;
-  if (found === undefined) return undefined;
-  return found.length > MAX_START_ERROR_LENGTH
-    ? `${found.slice(0, MAX_START_ERROR_LENGTH)}…`
-    : found;
+  settle();
+  if (cause === undefined) return undefined;
+  return cause.length > MAX_START_ERROR_LENGTH
+    ? `${cause.slice(0, MAX_START_ERROR_LENGTH)}…`
+    : cause;
 }
 
 /**
