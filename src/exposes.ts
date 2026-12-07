@@ -51,6 +51,11 @@ export interface PathMeta {
   description?: string;
   units?: string;
   renderer?: PathRenderer;
+  /**
+   * Zigbee devices report on change, so a quiet value is not a stale one:
+   * signalk-server's staleness check only times out `periodic` paths.
+   */
+  updateContract: "event";
 }
 
 export interface PathMapping {
@@ -312,6 +317,7 @@ export function exposeMapping(expose: Expose, basePath: string): PathMapping {
   }
   const meta: PathMeta = {
     displayName: expose.label ?? property,
+    updateContract: "event",
   };
   if (expose.description !== undefined) meta.description = expose.description;
   if (conversion.units !== undefined) meta.units = conversion.units;
