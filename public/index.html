@@ -416,14 +416,28 @@
       const UNSTABLE_COUNT = 2;
 
       /**
-       * Why a running network is not steady: lost coordinator connections,
-       * restarts, and the error Zigbee2MQTT logged before it went offline.
+       * Why a running network is not steady: failed starts, lost coordinator
+       * connections, restarts, and the error Zigbee2MQTT logged before it
+       * went offline.
        */
       function troubleLines(net) {
         if (net.phase !== "running") return [];
         const lines = [];
         const lost = net.recentAdapterDisconnects ?? 0;
         const restarts = net.recentRestarts ?? 0;
+        const failed = net.failedStarts ?? 0;
+        if (failed >= UNSTABLE_COUNT) {
+          lines.push(
+            `Zigbee2MQTT failed to start ${failed} times in the last 10 minutes.` +
+              (net.coordinator === "espos" &&
+              net.startError?.coordinatorLink === true
+                ? " The coordinator does not answer: check that it is up, and that no other Signal K server or Zigbee2MQTT is set up for it."
+                : ""),
+          );
+          if (net.startError) {
+            lines.push(`Last start error: ${net.startError.message}`);
+          }
+        }
         if (lost >= UNSTABLE_COUNT) {
           lines.push(
             net.coordinator === "espos"

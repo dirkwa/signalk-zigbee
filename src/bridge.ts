@@ -252,6 +252,8 @@ export function logText(message: string): string {
   return message.replace(NAMESPACE_PREFIX, "");
 }
 
+/** Longest start error shown in the one-line plugin status. */
+const MAX_NOTE_CAUSE = 120;
 /** From this many in `RECENT_MS`, restarts or disconnects are reported. */
 export const UNSTABLE_COUNT = 2;
 
@@ -265,12 +267,27 @@ export function unstableNote(net: {
   coordinator: string;
   recentRestarts: number;
   recentAdapterDisconnects: number;
+  failedStarts?: number;
+  startError?: { message: string; coordinatorLink: boolean };
 }): string {
   const lost = net.recentAdapterDisconnects;
   if (lost >= UNSTABLE_COUNT) {
     return net.coordinator === "espos"
       ? `, lost the espOS coordinator ${String(lost)}× in 10 min; is another Zigbee2MQTT using it?`
       : `, lost the coordinator ${String(lost)}× in 10 min`;
+  }
+  const failed = net.failedStarts ?? 0;
+  if (failed >= UNSTABLE_COUNT) {
+    const hint =
+      net.coordinator === "espos" && net.startError?.coordinatorLink === true
+        ? "; the coordinator does not answer: is it up, and is another Zigbee2MQTT using it?"
+        : "";
+    const cause = net.startError?.message;
+    const shown =
+      cause === undefined
+        ? ""
+        : `: ${cause.length > MAX_NOTE_CAUSE ? `${cause.slice(0, MAX_NOTE_CAUSE)}…` : cause}`;
+    return `, fails to start (${String(failed)}× in 10 min)${shown}${hint}`;
   }
   if (net.recentRestarts >= UNSTABLE_COUNT) {
     return `, restarted ${String(net.recentRestarts)}× in 10 min`;

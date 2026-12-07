@@ -378,3 +378,80 @@ export async function ensureZ2mFiles(
   await writeFile(tokenFile, `${frontendToken}\n`, { mode: 0o600 });
   return { frontendToken };
 }
+
+/**
+ * Lines Zigbee2MQTT logs around every failed start that name no cause
+ * (`controller.ts`), so the cause is the error before them.
+ */
+const GENERIC_START_ERRORS = [
+  /^z2m: Error while starting zigbee-herdsman$/,
+  /^z2m: Failed to start zigbee-herdsman$/,
+  /^z2m: Check https?:\/\//,
+];
+/** The first line of every Zigbee2MQTT start. */
+const STARTING = /^\[[^\]]*\]\s+info:\s*z2m: Starting Zigbee2MQTT version/;
+/** What Zigbee2MQTT logs right before the error that ended its start. */
+const EXITING = /^z2m: Exiting\.\.\.$/;
+/** Longest start error kept; adapter errors can carry whole frames. */
+const MAX_START_ERROR_LENGTH = 300;
+// eslint-disable-next-line no-control-regex
+const ANSI_COLOR = /\x1b\[[0-9;]*m/g;
+/** A Zigbee2MQTT console line: `[2026-12-07 09:44:08] error: \tz2m: …`. */
+const ERROR_LINE = /^\[[^\]]*\]\s+error:\s*(.*)$/;
+
+/**
+ * The cause of Zigbee2MQTT's last failed start, from its container log:
+ * the last error line that is not one it logs for every failed start.
+ * Zigbee2MQTT connects to MQTT only once zigbee-herdsman has started, so a
+ * start that fails earlier leaves no trace on bridge/logging.
+ */
+export function startErrorFromLogs(lines: string[]): string | undefined {
+  // Each start logs "Starting Zigbee2MQTT version". The cause is that of
+  // the last start that logged errors, or none when those errors name
+  // none; a start still under way without errors keeps the one before.
+  let cause: string | undefined;
+  let afterExit: string | undefined;
+  let last: string | undefined;
+  let failed = false;
+  const settle = () => {
+    if (failed) cause = afterExit || last;
+  };
+  for (const raw of lines) {
+    const line = raw.replace(ANSI_COLOR, "");
+    if (STARTING.test(line)) {
+      settle();
+      afterExit = undefined;
+      last = undefined;
+      failed = false;
+      continue;
+    }
+    const text = ERROR_LINE.exec(line)?.[1]?.trim();
+    if (!text) continue;
+    failed = true;
+    if (EXITING.test(text)) {
+      // The thrown error follows "Exiting..."; hints may follow it.
+      afterExit = "";
+      continue;
+    }
+    if (GENERIC_START_ERRORS.some((re) => re.test(text))) continue;
+    if (afterExit === "") afterExit = text;
+    last = text;
+  }
+  settle();
+  if (cause === undefined) return undefined;
+  return cause.length > MAX_START_ERROR_LENGTH
+    ? `${cause.slice(0, MAX_START_ERROR_LENGTH)}…`
+    : cause;
+}
+
+/**
+ * Whether a start error says the coordinator did not answer or the link
+ * to it broke: zigbee-herdsman's send timeouts and socket errors.
+ */
+export function coordinatorLinkError(text: string): boolean {
+  // Zigbee2MQTT's own MQTT connection fails with the same socket errors.
+  if (/^z2m: MQTT\b/.test(text)) return false;
+  return /after \d+ ?ms|Failure send|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ETIMEDOUT/i.test(
+    text,
+  );
+}
