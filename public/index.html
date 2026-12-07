@@ -166,6 +166,7 @@
       }
       .notice {
         margin: 10px 0 0;
+        overflow-wrap: anywhere;
       }
     </style>
   </head>
@@ -411,6 +412,43 @@
         );
       }
 
+      /** From this many in 10 minutes, restarts or disconnects are shown. */
+      const UNSTABLE_COUNT = 2;
+
+      /**
+       * Why a running network is not steady: lost coordinator connections,
+       * restarts, and the error Zigbee2MQTT logged before it went offline.
+       */
+      function troubleLines(net) {
+        if (net.phase !== "running") return [];
+        const lines = [];
+        const lost = net.recentAdapterDisconnects ?? 0;
+        const restarts = net.recentRestarts ?? 0;
+        if (lost >= UNSTABLE_COUNT) {
+          lines.push(
+            net.coordinator === "espos"
+              ? `Zigbee2MQTT lost the coordinator ${lost} times in the last 10 minutes. ` +
+                  "An espOS coordinator serves one Zigbee2MQTT at a time and lets a newcomer take over: " +
+                  "check that no other Signal K server or Zigbee2MQTT is set up for it."
+              : `Zigbee2MQTT lost the coordinator ${lost} times in the last 10 minutes.`,
+          );
+        } else if (restarts >= UNSTABLE_COUNT) {
+          lines.push(
+            `Zigbee2MQTT restarted ${restarts} times in the last 10 minutes.`,
+          );
+        }
+        const unsteady =
+          net.online === false ||
+          lost >= UNSTABLE_COUNT ||
+          restarts >= UNSTABLE_COUNT;
+        if (net.offlineReason && unsteady) {
+          lines.push(
+            `Last error before Zigbee2MQTT went offline: ${net.offlineReason.message}`,
+          );
+        }
+        return lines;
+      }
+
       function network(net, brokerConnected) {
         const [label, cls] = stateOf(net, brokerConnected);
         const token = tokens[net.id];
@@ -469,6 +507,9 @@
           notice?.network === net.id
             ? el("p", { class: "notice ok" }, notice.text)
             : null,
+          ...troubleLines(net).map((text) =>
+            el("p", { class: "notice warn" }, text),
+          ),
           rows.length
             ? el(
                 "div",

@@ -101,6 +101,21 @@ export interface NetworkStatus {
   baseTopic: string;
   /** Zigbee2MQTT's own bridge/state; undefined until it reported once. */
   online: boolean | undefined;
+  /**
+   * When Zigbee2MQTT went offline, as an ISO time; undefined while it is
+   * online or when the bridge did not see it go (a retained offline state).
+   */
+  offlineSince: string | undefined;
+  /** How often Zigbee2MQTT came back online in the last ten minutes. */
+  recentRestarts: number;
+  /** How often Zigbee2MQTT lost its coordinator in the last ten minutes. */
+  recentAdapterDisconnects: number;
+  /**
+   * The error Zigbee2MQTT logged in the seconds before it last went offline,
+   * with its ISO time; undefined when it logged none or the bridge did not
+   * see it go.
+   */
+  offlineReason: { message: string; at: string } | undefined;
   /** Seconds until pairing closes; undefined while it is closed. */
   pairingSeconds: number | undefined;
   devices: DeviceStatus[];
@@ -115,6 +130,19 @@ interface DeviceEntry {
 
 interface NetworkState extends BridgeNetwork {
   online: boolean | undefined;
+  /** When bridge/state turned offline (ms since the epoch). */
+  offlineSince: number | undefined;
+  /**
+   * When bridge/state turned online again after going offline while the
+   * bridge watched, last ten minutes, on the monotonic clock.
+   */
+  restarts: number[];
+  /** When Zigbee2MQTT logged losing its adapter, as above. */
+  adapterDisconnects: number[];
+  /** Zigbee2MQTT's last error from bridge/logging; `tick` is monotonic. */
+  lastError: { message: string; at: number; tick: number } | undefined;
+  /** See `NetworkStatus.offlineReason`; `at` in ms since the epoch. */
+  offlineReason: { message: string; at: number } | undefined;
   /** Keyed by friendly name, which is what state topics carry. */
   devices: Map<string, DeviceEntry>;
   /**
@@ -142,6 +170,7 @@ interface PathTarget {
 }
 
 interface PendingRequest {
+  network: NetworkState;
   resolve(data: unknown): void;
   reject(err: Error): void;
   timer: ReturnType<typeof setTimeout>;
@@ -155,6 +184,75 @@ const MAX_EARLY_STATES = 256;
 /** Zigbee2MQTT echoes this field in the matching bridge/response. */
 const TRANSACTION_BYTES = 6;
 const DEVICE_TOPIC_SUFFIXES = ["/set", "/get", "/availability"];
+/** How far back restarts and adapter disconnects are counted. */
+export const RECENT_MS = 10 * 60_000;
+/**
+ * What Zigbee2MQTT logs when its coordinator connection drops while it runs
+ * (`controller.ts`); it then stops and its runtime starts it again.
+ */
+const ADAPTER_DISCONNECTED = /^Adapter disconnected\b/;
+/** An error this close before going offline counts as the reason. */
+const REASON_WINDOW_MS = 10_000;
+/** Longest error text kept; device errors can carry whole frames. */
+const MAX_ERROR_LENGTH = 300;
+/**
+ * Zigbee2MQTT's logger puts the namespace in front of the text, so a
+ * bridge/logging message reads `z2m: Adapter disconnected, stopping` or
+ * `zh:zboss:driv: ==> Error: …`. Namespaces have no spaces.
+ */
+const NAMESPACE_PREFIX = /^\S+: /;
+
+/** Elapsed time for counting windows, immune to clock steps. */
+function monotonic(): number {
+  return performance.now();
+}
+
+/** A bridge/logging message without its namespace prefix. */
+export function logText(message: string): string {
+  return message.replace(NAMESPACE_PREFIX, "");
+}
+
+/** From this many in `RECENT_MS`, restarts or disconnects are reported. */
+export const UNSTABLE_COUNT = 2;
+
+/**
+ * A note for the plugin status when Zigbee2MQTT keeps losing its
+ * coordinator or restarting; empty while it runs steadily. An espOS
+ * coordinator serves one client and lets a newcomer take over, so a second
+ * Zigbee2MQTT set up for it makes both drop out in turn.
+ */
+export function unstableNote(net: {
+  coordinator: string;
+  recentRestarts: number;
+  recentAdapterDisconnects: number;
+}): string {
+  const lost = net.recentAdapterDisconnects;
+  if (lost >= UNSTABLE_COUNT) {
+    return net.coordinator === "espos"
+      ? `, lost the espOS coordinator ${String(lost)}× in 10 min; is another Zigbee2MQTT using it?`
+      : `, lost the coordinator ${String(lost)}× in 10 min`;
+  }
+  if (net.recentRestarts >= UNSTABLE_COUNT) {
+    return `, restarted ${String(net.recentRestarts)}× in 10 min`;
+  }
+  return "";
+}
+
+/**
+ * Why a request to an offline Zigbee2MQTT fails, with the error it logged
+ * right before going offline when the bridge saw it go.
+ */
+function offlineMessage(net: NetworkState): string {
+  const reason =
+    net.offlineSince !== undefined ? net.offlineReason?.message : undefined;
+  return `Zigbee2MQTT is offline${reason ? ` (last error: ${reason})` : ""}`;
+}
+
+/** Drops the times older than `RECENT_MS` and returns how many are left. */
+function countRecent(times: number[], now = monotonic()): number {
+  while (times.length > 0 && times[0]! < now - RECENT_MS) times.shift();
+  return times.length;
+}
 
 /**
  * Zigbee2MQTT's last_seen (ISO_8601, ISO_8601_local or epoch ms) when
@@ -213,6 +311,8 @@ export class ZigbeeBridge {
   /** Bridge requests awaiting their response, by transaction id. */
   private readonly pending = new Map<string, PendingRequest>();
   private connected = false;
+  /** Re-reports once a restart or disconnect drops out of `RECENT_MS`. */
+  private readonly expiryTimers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(
     private readonly app: BridgeApp,
@@ -222,6 +322,11 @@ export class ZigbeeBridge {
       this.networks.set(net.baseTopic, {
         ...net,
         online: undefined,
+        offlineSince: undefined,
+        restarts: [],
+        adapterDisconnects: [],
+        lastError: undefined,
+        offlineReason: undefined,
         devices: new Map(),
         earlyState: new Map(),
         optionsRequested: false,
@@ -258,7 +363,12 @@ export class ZigbeeBridge {
       this.connected = false;
       // Wait for a fresh bridge/state: a broker that lost its retained
       // messages would otherwise leave the last report standing.
-      for (const net of this.networks.values()) net.online = undefined;
+      for (const net of this.networks.values()) {
+        net.online = undefined;
+        net.offlineSince = undefined;
+        // What happens while the bridge cannot see has no known reason.
+        net.offlineReason = undefined;
+      }
       this.options.onChange?.();
     });
     client.on("error", (err) => {
@@ -271,6 +381,8 @@ export class ZigbeeBridge {
     const client = this.client;
     this.client = undefined;
     this.connected = false;
+    for (const timer of this.expiryTimers) clearTimeout(timer);
+    this.expiryTimers.clear();
     for (const [transaction, request] of this.pending) {
       clearTimeout(request.timer);
       request.reject(new Error("stopped"));
@@ -285,6 +397,19 @@ export class ZigbeeBridge {
       id: net.id,
       baseTopic: net.baseTopic,
       online: net.online,
+      offlineSince:
+        net.offlineSince === undefined
+          ? undefined
+          : new Date(net.offlineSince).toISOString(),
+      recentRestarts: countRecent(net.restarts),
+      recentAdapterDisconnects: countRecent(net.adapterDisconnects),
+      offlineReason:
+        net.offlineReason === undefined
+          ? undefined
+          : {
+              message: net.offlineReason.message,
+              at: new Date(net.offlineReason.at).toISOString(),
+            },
       pairingSeconds: secondsUntil(net.pairingEnd),
       devices: [...net.devices.values()].map((entry) => ({
         ieeeAddress: entry.device.ieee_address,
@@ -370,12 +495,19 @@ export class ZigbeeBridge {
     return [...this.networks.values()].find((n) => n.id === networkId);
   }
 
-  /** A bridge request whose bridge/response decides the outcome. */
+  /**
+   * A bridge request whose bridge/response decides the outcome. While
+   * Zigbee2MQTT reports itself offline, nobody would answer, so it fails at
+   * once instead of after the timeout.
+   */
   private request(
     net: NetworkState,
     name: string,
     body: object,
   ): Promise<unknown> {
+    if (net.online === false) {
+      return Promise.reject(new BridgeRequestError(offlineMessage(net), 503));
+    }
     const transaction = randomBytes(TRANSACTION_BYTES).toString("hex");
     const timeoutMs = this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
     return new Promise((resolve, reject) => {
@@ -385,7 +517,7 @@ export class ZigbeeBridge {
           new BridgeRequestError(`Zigbee2MQTT did not answer ${name}`, 504),
         );
       }, timeoutMs);
-      this.pending.set(transaction, { resolve, reject, timer });
+      this.pending.set(transaction, { network: net, resolve, reject, timer });
       this.publish(`${net.baseTopic}/bridge/request/${name}`, {
         ...body,
         transaction,
@@ -446,8 +578,34 @@ export class ZigbeeBridge {
         typeof body === "object" && body !== null
           ? (body as { state?: unknown }).state
           : payload.toString("utf8");
-      net.online = state === "online";
+      const online =
+        state === "online" ? true : state === "offline" ? false : undefined;
+      if (online === true) {
+        // A restart is a return from an offline the bridge saw happen: a
+        // retained offline (Zigbee2MQTT stopped with the plugin) or the
+        // unknown state after an MQTT reconnect is no news.
+        if (net.online === false && net.offlineSince !== undefined) {
+          this.noteRecent(net.restarts);
+        }
+        net.offlineSince = undefined;
+      } else if (online === false) {
+        // Only a transition the bridge saw has a time and a reason.
+        if (net.online === true) {
+          net.offlineSince = Date.now();
+          const last = net.lastError;
+          net.offlineReason =
+            last !== undefined && last.tick >= monotonic() - REASON_WINDOW_MS
+              ? { message: last.message, at: last.at }
+              : undefined;
+        }
+        this.failPending(net);
+      }
+      net.online = online;
       this.options.onChange?.();
+      return;
+    }
+    if (rest === "bridge/logging") {
+      this.onLogging(net, payload);
       return;
     }
     if (rest === "bridge/devices") {
@@ -493,13 +651,62 @@ export class ZigbeeBridge {
   }
 
   /**
+   * Zigbee2MQTT publishes every log line above debug as
+   * `{ message, level, namespace }`. Its errors say why it went offline,
+   * which bridge/state does not.
+   */
+  private onLogging(net: NetworkState, payload: Buffer): void {
+    // Zigbee2MQTT logs every MQTT publish at info; skip parsing those.
+    if (!payload.includes('"error"')) return;
+    const body = jsonPayload(payload) as
+      { level?: unknown; message?: unknown } | undefined;
+    if (typeof body !== "object" || body === null) return;
+    if (body.level !== "error" || typeof body.message !== "string") return;
+    const message =
+      body.message.length > MAX_ERROR_LENGTH
+        ? `${body.message.slice(0, MAX_ERROR_LENGTH)}…`
+        : body.message;
+    net.lastError = { message, at: Date.now(), tick: monotonic() };
+    if (ADAPTER_DISCONNECTED.test(logText(body.message))) {
+      this.noteRecent(net.adapterDisconnects);
+      this.options.onChange?.();
+    }
+  }
+
+  /** Fails the requests still waiting on a network that went offline. */
+  private failPending(net: NetworkState): void {
+    for (const [transaction, request] of this.pending) {
+      if (request.network !== net) continue;
+      clearTimeout(request.timer);
+      this.pending.delete(transaction);
+      request.reject(new BridgeRequestError(offlineMessage(net), 503));
+    }
+  }
+
+  /**
+   * Records a restart or disconnect now, and reports again once it no
+   * longer counts, so the status does not keep it after things settled.
+   */
+  private noteRecent(times: number[]): void {
+    times.push(monotonic());
+    const timer = setTimeout(() => {
+      this.expiryTimers.delete(timer);
+      this.options.onChange?.();
+    }, RECENT_MS + 1000);
+    timer.unref?.();
+    this.expiryTimers.add(timer);
+  }
+
+  /**
    * Zigbee2MQTT does not retain device state by default, so after a
    * Signal K restart a sensor's paths would stay empty until it reports
    * again, which can take an hour. Retained state plus last_seen gives the
    * last values back right away, with the time they were reported.
    */
   private ensureOptions(net: NetworkState, info: unknown): void {
-    if (net.optionsRequested) return;
+    // A retained bridge/info outlives the run that published it; ask the
+    // next run, whose bridge/info comes once it is online.
+    if (net.optionsRequested || net.online === false) return;
     const config = (
       info as
         | {

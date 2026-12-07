@@ -22,7 +22,7 @@ import {
   type HostMount,
   type StopOptions,
 } from "signalk-container-helper";
-import { ZigbeeBridge, type NetworkStatus } from "./bridge.js";
+import { unstableNote, ZigbeeBridge, type NetworkStatus } from "./bridge.js";
 import {
   applyDefaults,
   baseTopic,
@@ -122,6 +122,14 @@ export interface NetworkReport {
   baseTopic: string;
   coordinatorAddress?: string;
   online?: boolean;
+  /** When Zigbee2MQTT went offline, while it is (ISO time), if seen. */
+  offlineSince?: string;
+  /** Zigbee2MQTT's returns from offline in the last ten minutes. */
+  recentRestarts: number;
+  /** Zigbee2MQTT's lost coordinator connections in the last ten minutes. */
+  recentAdapterDisconnects: number;
+  /** The error Zigbee2MQTT logged right before it last went offline. */
+  offlineReason?: { message: string; at: string };
   /** Seconds until pairing closes; absent while it is closed. */
   pairingSeconds?: number;
   devices: NetworkStatus["devices"];
@@ -278,6 +286,10 @@ export class ZigbeeRunner {
               ? undefined
               : run.net.esposAddress || undefined),
           online: live?.online,
+          offlineSince: live?.offlineSince,
+          recentRestarts: live?.recentRestarts ?? 0,
+          recentAdapterDisconnects: live?.recentAdapterDisconnects ?? 0,
+          offlineReason: live?.offlineReason,
           pairingSeconds: live?.pairingSeconds,
           devices: live?.devices ?? [],
         };
@@ -988,7 +1000,10 @@ export class ZigbeeRunner {
               ? "online"
               : "Zigbee2MQTT offline";
         const count = n.devices.length;
-        return `${n.id}: ${state}, ${count} device${count === 1 ? "" : "s"}`;
+        return (
+          `${n.id}: ${state}, ${count} device${count === 1 ? "" : "s"}` +
+          unstableNote(n)
+        );
       });
     if (status.discovered.length > 0) {
       parts.push(
