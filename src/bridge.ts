@@ -480,6 +480,9 @@ export class ZigbeeBridge {
         net.awaitingList = true;
         net.afterGap.clear();
         net.releaseAfterList.clear();
+        // States kept before this gap may belong to whoever had a name then;
+        // the broker replays the retained ones.
+        net.earlyState.clear();
       }
       this.options.onChange?.();
     });
@@ -829,7 +832,7 @@ export class ZigbeeBridge {
     // After an MQTT gap, the device list decides whose state this is: kept
     // with what arrives before the list, newest first over a held one.
     if (net.awaitingList) {
-      remember(net.earlyState, rest, state);
+      remember(net.earlyState, rest, state, (n) => net.devices.has(n));
       return;
     }
     this.deliverState(net, rest, state);
@@ -966,7 +969,7 @@ export class ZigbeeBridge {
     const required = (info as { restart_required?: unknown } | undefined)
       ?.restart_required;
     if (typeof required === "boolean") net.restartRequiredKnown = true;
-    if (required === false && net.restart === "needed") {
+    if (required === false && net.restart !== "none") {
       net.restart = "none";
       net.restartTries = 0;
     }

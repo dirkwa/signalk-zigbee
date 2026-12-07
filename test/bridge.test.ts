@@ -1212,6 +1212,22 @@ describe("ZigbeeBridge", () => {
       expect(lastValue(PATH)).toBeNull();
     });
 
+    it("drops states kept before a second MQTT gap", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        sensor("Salon", "0x0000000000000001"),
+      ]);
+      mqtt.emit("close");
+      mqtt.emit("connect");
+      mqtt.deliver(`${BASE}/Salon`, { temperature: 20 });
+      mqtt.emit("close");
+      mqtt.emit("connect");
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        sensor("Salon", "0x0000000000000002"),
+      ]);
+      expect(lastValue(PATH)).toBeNull();
+    });
+
     it("does not let unlisted names push out held states of listed devices", () => {
       makeBridge();
       const many = Array.from({ length: 300 }, (_, i) =>
