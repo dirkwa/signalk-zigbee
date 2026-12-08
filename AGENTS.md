@@ -51,10 +51,12 @@ coordinator is its own Zigbee network; networks are never merged.
   seeded in a new network's `configuration.yaml`. Availability needs a
   Zigbee2MQTT restart, which the bridge asks for only for a Zigbee2MQTT the
   plugin runs.
-- Every path is an event path (`meta.updateContract: "event"`), so
-  signalk-server never times it out: the plugin empties paths itself, on
-  Zigbee2MQTT availability, for paths no device serves any more, and for
-  all of them when the bridge stops.
+- Every path is an event path (`meta.updateContract: "event"`, plus
+  `meta.timeout: 0` for signalk-server 2.31-2.37, which read the
+  contract only from stored metadata), so signalk-server never times it
+  out: the plugin empties paths itself, on Zigbee2MQTT availability, for
+  paths no device serves any more, and for all of them when the bridge
+  stops.
 - Mosquitto runs as the image's uid 1883 with the data directory bound over
   the image's `VOLUME` paths. signalk-container counts anonymous volumes as
   drift and would recreate the broker on every start; running as root would
