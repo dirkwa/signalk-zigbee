@@ -238,8 +238,11 @@ quiet value alone instead of emptying it after its default timeout. Signal K
 2.31 to 2.37 read that contract only from metadata the server stores, so
 every path also carries `meta.timeout: 0`, which those releases read from
 the plugin too and which means the same: never stale. To have a path timed
-out anyway, set a timeout for it in the Data Browser, which takes
-precedence.
+out anyway, set both its update contract to `periodic` and a timeout for it
+in the Data Browser; what you set there takes precedence. Metadata belongs to
+a path, not to a source, so give a device a base path of its own: on a path
+that another source publishes to as well, these settings would keep that
+source's values from timing out too.
 Values are emptied instead when:
 
 - Zigbee2MQTT marks the device offline: a battery device after 25 hours
