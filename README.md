@@ -239,7 +239,9 @@ quiet value alone instead of emptying it after its default timeout. Signal K
 every path also carries `meta.timeout: 0`, which those releases read from
 the plugin too and which means the same: never stale. To have a path timed
 out anyway, set both its update contract to `periodic` and a timeout for it
-in the Data Browser; what you set there takes precedence. Metadata belongs to
+in the Data Browser; what you set there takes precedence. Timeouts apply only
+while **Enforce Data Timeouts** is on (Server → Settings), which is off by
+default in Signal K 2.38. Metadata belongs to
 a path, not to a source, so give a device a base path of its own: on a path
 that another source publishes to as well, these settings would keep that
 source's values from timing out too.
