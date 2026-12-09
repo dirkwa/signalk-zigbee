@@ -21,9 +21,18 @@ describe("applyDefaults", () => {
       brokerPort: 1883,
       mosquittoTag: "2.0.22",
       pathTemplate: "zigbee.{network}.{name}",
+      otaBlockDelay: 50,
       networks: [],
       devices: [],
     });
+  });
+
+  it("keeps the OTA block delay within what Zigbee2MQTT accepts", () => {
+    expect(applyDefaults({ otaBlockDelay: 250 }).otaBlockDelay).toBe(250);
+    expect(applyDefaults({ otaBlockDelay: 10 }).otaBlockDelay).toBe(50);
+    expect(applyDefaults({ otaBlockDelay: 60000 }).otaBlockDelay).toBe(5000);
+    expect(applyDefaults({ otaBlockDelay: 300.4 }).otaBlockDelay).toBe(300);
+    expect(applyDefaults({ otaBlockDelay: "fast" }).otaBlockDelay).toBe(50);
   });
 
   it("gives each network its own default frontend port", () => {

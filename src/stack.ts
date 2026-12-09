@@ -163,6 +163,9 @@ export function z2mEnv(
     ZIGBEE2MQTT_CONFIG_FRONTEND_AUTH_TOKEN: frontendToken,
     ZIGBEE2MQTT_CONFIG_FRONTEND_PORT: String(net.frontendPort),
     ZIGBEE2MQTT_CONFIG_HOMEASSISTANT_ENABLED: "false",
+    ZIGBEE2MQTT_CONFIG_OTA_IMAGE_BLOCK_RESPONSE_DELAY: String(
+      settings.otaBlockDelay,
+    ),
   };
   if (net.coordinator === "usb") {
     env.ZIGBEE2MQTT_CONFIG_SERIAL_BAUDRATE = String(net.baudrate);
