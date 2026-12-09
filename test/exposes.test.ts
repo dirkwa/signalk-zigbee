@@ -118,6 +118,15 @@ describe("SNZB-02D", () => {
     ]);
   });
 
+  it("declares every path never stale, for every server with stale detection", () => {
+    for (const { meta } of deviceMappings(
+      device,
+      "environment.inside.saloon",
+    )) {
+      expect(meta).toMatchObject({ updateContract: "event", timeout: 0 });
+    }
+  });
+
   it("converts readings to SI", () => {
     expect(byProperty("temperature").toSk(21.3)).toBeCloseTo(294.45, 6);
     expect(byProperty("temperature").meta.units).toBe("K");

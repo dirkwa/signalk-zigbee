@@ -181,6 +181,7 @@ describe("ZigbeeBridge", () => {
         description: "Measured temperature value",
         units: "K",
         updateContract: "event",
+        timeout: 0,
       },
     });
   });

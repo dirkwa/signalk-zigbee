@@ -56,6 +56,11 @@ export interface PathMeta {
    * signalk-server's staleness check only times out `periodic` paths.
    */
   updateContract: "event";
+  /**
+   * Never stale, for signalk-server 2.31 to 2.37: they take the contract
+   * only from the metadata the server stores, but a timeout from this delta.
+   */
+  timeout: 0;
 }
 
 export interface PathMapping {
@@ -318,6 +323,7 @@ export function exposeMapping(expose: Expose, basePath: string): PathMapping {
   const meta: PathMeta = {
     displayName: expose.label ?? property,
     updateContract: "event",
+    timeout: 0,
   };
   if (expose.description !== undefined) meta.description = expose.description;
   if (conversion.units !== undefined) meta.units = conversion.units;
