@@ -101,19 +101,22 @@ address is shown in the web app as given.
 ### Web interface access
 
 Host networking puts each Zigbee2MQTT web interface on the LAN, where it
-would give anyone full control of that Zigbee network. The plugin therefore
-generates an access token per network, kept in
+would give anyone full control of that Zigbee network. For each Zigbee2MQTT
+it runs, the plugin therefore generates an access token, kept in
 `plugin-config-data/signalk-zigbee/networks/<id>/frontend-token`. The links
 in the Zigbee web app carry the token when you are logged in to Signal K as
-an admin; anyone else is asked for it by Zigbee2MQTT.
+an admin; anyone else is asked for it by Zigbee2MQTT. A Zigbee2MQTT that
+runs elsewhere gets no token from the plugin; set up its own frontend
+authentication.
 
 ### Pairing
 
 Open the **Zigbee** web app, press **Allow pairing** on a network, then put
 the device into pairing mode (on most Sonoff sensors: hold the button for
 five seconds). A new device is named after its IEEE address; admins can
-**Rename** it right in the device list. The full Zigbee2MQTT interface is
-linked from the same page, for OTA updates and the network map.
+**Rename** it right in the device list. For a Zigbee2MQTT the plugin runs,
+the full Zigbee2MQTT interface is linked from the same page, for OTA updates
+and the network map; a Zigbee2MQTT that runs elsewhere is opened directly.
 
 When Zigbee2MQTT has a firmware update for a device, the device list marks
 it, with the release notes as a tooltip and, for a Zigbee2MQTT the plugin
