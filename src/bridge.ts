@@ -421,6 +421,12 @@ export class ZigbeeBridge {
   private readonly paths = new Map<string, PathTarget>();
   /** Paths a PUT handler was registered for; the server cannot unregister. */
   private readonly putPaths = new Set<string>();
+  /**
+   * Paths that hold a value from this bridge. A command path is emptied
+   * only if it is in here: `identify` never gets a value, and a null would
+   * show up in the Data Browser and in recorders as if it had.
+   */
+  private readonly valued = new Set<string>();
   /** Bridge requests awaiting their response, by transaction id. */
   private readonly pending = new Map<string, PendingRequest>();
   private connected = false;
@@ -537,6 +543,7 @@ export class ZigbeeBridge {
   private emptyAll(): void {
     const byNetwork = new Map<NetworkState, string[]>();
     for (const [path, target] of this.paths) {
+      if (!this.takeForEmptying(path, target.mapping)) continue;
       const list = byNetwork.get(target.network) ?? [];
       list.push(path);
       byNetwork.set(target.network, list);
@@ -958,13 +965,16 @@ export class ZigbeeBridge {
 
   /** Clears every path of a device, now. */
   private emitEmpty(net: NetworkState, entry: DeviceEntry): void {
-    if (entry.mappings.length === 0) return;
+    const paths = entry.mappings
+      .filter((m) => this.takeForEmptying(m.path, m))
+      .map((m) => m.path);
+    if (paths.length === 0) return;
     this.app.handleMessage(PLUGIN_ID, {
       updates: [
         {
           $source: this.source(net),
           timestamp: new Date().toISOString(),
-          values: entry.mappings.map((m) => ({ path: m.path, value: null })),
+          values: paths.map((path) => ({ path, value: null })),
         },
       ],
     });
@@ -1129,10 +1139,10 @@ export class ZigbeeBridge {
         entry.device.ieee_address,
       ]),
     );
-    const before = new Map<string, string>();
+    const before = new Map<string, PathTarget>();
     for (const [path, target] of this.paths) {
       if (target.network !== net) continue;
-      before.set(path, target.entry.device.ieee_address);
+      before.set(path, target);
       this.paths.delete(path);
     }
     net.devices.clear();
@@ -1176,8 +1186,10 @@ export class ZigbeeBridge {
     // as they never time out.
     const gone = [...before]
       .filter(
-        ([path, ieee]) =>
-          this.paths.get(path)?.entry.device.ieee_address !== ieee,
+        ([path, was]) =>
+          this.paths.get(path)?.entry.device.ieee_address !==
+            was.entry.device.ieee_address &&
+          this.takeForEmptying(path, was.mapping),
       )
       .map(([path]) => path);
     if (gone.length > 0) {
@@ -1240,6 +1252,14 @@ export class ZigbeeBridge {
     }
   }
 
+  /**
+   * Whether emptying `path` sends a null: always for a reported value, for
+   * a command only once it got one. Either way it holds none afterwards.
+   */
+  private takeForEmptying(path: string, mapping: PathMapping): boolean {
+    return this.valued.delete(path) || mapping.reported;
+  }
+
   private emitState(
     net: NetworkState,
     entry: DeviceEntry,
@@ -1249,7 +1269,9 @@ export class ZigbeeBridge {
     for (const mapping of entry.mappings) {
       if (!(mapping.property in state.body)) continue;
       const value = mapping.toSk(state.body[mapping.property]);
-      if (value !== undefined) values.push({ path: mapping.path, value });
+      if (value === undefined) continue;
+      values.push({ path: mapping.path, value });
+      this.valued.add(mapping.path);
     }
     if (values.length === 0) return;
     this.app.handleMessage(PLUGIN_ID, {

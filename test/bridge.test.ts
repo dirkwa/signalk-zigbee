@@ -487,6 +487,138 @@ describe("ZigbeeBridge", () => {
       const result = await put("zigbee.main.salon.temperatureUnits", "celsius");
       expect(result.statusCode).toBe(404);
     });
+
+    it("starts a siren through its set-only property", async () => {
+      mqtt.deliver(`${BASE}/bridge/devices`, [siren()]);
+      const result = await put("zigbee.main.siren.sirenOn", 1);
+      expect(result).toEqual({ state: "COMPLETED", statusCode: 200 });
+      expect(mqtt.published).toEqual([
+        { topic: `${BASE}/Siren/set`, message: '{"siren_on":"ON"}' },
+      ]);
+      // The siren reports it anyway, so the path shows it.
+      mqtt.deliver(`${BASE}/Siren`, { siren_on: "ON" });
+      expect(app.values()["zigbee.main.siren.sirenOn"]).toBe(true);
+    });
+  });
+
+  // SONOFF SNZB-09P: siren_on carries only the set flag.
+  function siren() {
+    return {
+      ieee_address: "0xa4c1382db7b60000",
+      friendly_name: "Siren",
+      type: "Router",
+      supported: true,
+      definition: {
+        model: "SNZB-09P",
+        vendor: "SONOFF",
+        exposes: [
+          {
+            type: "binary",
+            name: "siren_on",
+            property: "siren_on",
+            label: "Siren on",
+            access: 2,
+            value_on: "ON",
+            value_off: "OFF",
+          },
+          {
+            type: "numeric",
+            name: "alarm_duration",
+            property: "alarm_duration",
+            access: 7,
+            unit: "s",
+          },
+        ],
+      },
+    };
+  }
+
+  describe("set-only paths", () => {
+    const SIREN_ON = "zigbee.main.siren.sirenOn";
+    const DURATION = "zigbee.main.siren.alarmDuration";
+
+    /** Paths the last delta emptied. */
+    function emptied(): string[] {
+      const values = (app.deltas.at(-1)!.updates[0]!.values ?? []) as {
+        path: string;
+        value: unknown;
+      }[];
+      return values.filter((v) => v.value === null).map((v) => v.path);
+    }
+
+    it("get meta and a PUT handler before any value", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [siren()]);
+      const meta = app.deltas[0]!.updates[0]!.meta as { path: string }[];
+      expect(meta.map((m) => m.path)).toContain(SIREN_ON);
+      expect(app.puts.has(SIREN_ON)).toBe(true);
+    });
+
+    it("are emptied on offline only once they hold a value", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [siren()]);
+      mqtt.deliver(`${BASE}/Siren`, { alarm_duration: 10 });
+      mqtt.deliver(`${BASE}/Siren/availability`, { state: "offline" });
+      expect(emptied()).toEqual([DURATION]);
+
+      mqtt.deliver(`${BASE}/Siren/availability`, { state: "online" });
+      mqtt.deliver(`${BASE}/Siren`, { siren_on: "ON" });
+      mqtt.deliver(`${BASE}/Siren/availability`, { state: "offline" });
+      expect(emptied()).toEqual([SIREN_ON, DURATION]);
+      // Emptied once; the next offline leaves the command path alone.
+      mqtt.deliver(`${BASE}/Siren/availability`, { state: "online" });
+      mqtt.deliver(`${BASE}/Siren/availability`, { state: "offline" });
+      expect(emptied()).toEqual([DURATION]);
+    });
+
+    it("are emptied on stop and removal only once they hold a value", async () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [siren()]);
+      mqtt.deliver(`${BASE}/Siren`, { alarm_duration: 10 });
+      mqtt.deliver(`${BASE}/bridge/devices`, []);
+      expect(emptied()).toEqual([DURATION]);
+
+      mqtt.deliver(`${BASE}/bridge/devices`, [siren()]);
+      mqtt.deliver(`${BASE}/Siren`, { siren_on: "OFF" });
+      const before = app.deltas.length;
+      await bridge.stop();
+      expect(app.deltas.length).toBe(before + 1);
+      expect(emptied()).toEqual([SIREN_ON, DURATION]);
+    });
+
+    it("are emptied on stop only once they hold a value", async () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [siren()]);
+      await bridge.stop();
+      expect(emptied()).toEqual([DURATION]);
+    });
+
+    it("are emptied once when a rename moves them", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [siren()]);
+      mqtt.deliver(`${BASE}/Siren`, { siren_on: "ON" });
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        { ...siren(), friendly_name: "Horn" },
+      ]);
+      expect(emptied()).toEqual([SIREN_ON, DURATION]);
+      // The new path got no value yet, so offline leaves it alone.
+      mqtt.deliver(`${BASE}/Horn/availability`, { state: "offline" });
+      expect(emptied()).toEqual(["zigbee.main.horn.alarmDuration"]);
+    });
+
+    it("are emptied when another device takes the path", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [siren()]);
+      mqtt.deliver(`${BASE}/Siren`, { siren_on: "ON" });
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        { ...siren(), friendly_name: "Old" },
+        { ...siren(), friendly_name: "Siren", ieee_address: "0xb" },
+      ]);
+      expect(emptied()).toEqual([SIREN_ON, DURATION]);
+      // Taken over without a value of its own: offline sends no null.
+      mqtt.deliver(`${BASE}/Siren/availability`, { state: "offline" });
+      expect(emptied()).toEqual([DURATION]);
+    });
   });
 
   it("opens pairing through the bridge request API", async () => {

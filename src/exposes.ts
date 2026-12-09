@@ -69,6 +69,11 @@ export interface PathMapping {
   path: string;
   meta: PathMeta;
   writable: boolean;
+  /**
+   * Zigbee2MQTT lists it as reported (state flag). A command without the
+   * flag may still be reported, as the SNZB-09P's `siren_on` is.
+   */
+  reported: boolean;
   /** Zigbee2MQTT value → Signal K value; undefined drops the sample. */
   toSk(value: unknown): unknown;
   /** Signal K value → Zigbee2MQTT value; throws on invalid input. */
@@ -335,30 +340,54 @@ export function exposeMapping(expose: Expose, basePath: string): PathMapping {
     path: `${basePath}.${leafName(property)}`,
     meta,
     writable: (access & ACCESS_SET) !== 0,
+    reported: (access & ACCESS_STATE) !== 0,
     toSk: conversion.toSk,
     fromSk: conversion.fromSk,
   };
 }
 
 /**
- * Mappings for one device. Properties that are only settable (no state
- * flag) are skipped: Zigbee2MQTT never reports them, so a Signal K path for
- * them would stay empty forever.
+ * Words that mark a set-only command as one that wipes or restarts a
+ * device (`factory_reset`, `restart_device`, `reset_energy_meters` …): a
+ * PUT should not be able to do that, so these stay in the Zigbee2MQTT
+ * interface. Whole words only, so `preset` is not a reset.
+ */
+const DESTRUCTIVE_WORD = /^(reset|restart|reboot|clear|calibrat\w*)$/i;
+
+function isDestructiveCommand(property: string): boolean {
+  return property
+    .split(/_|(?<=[a-z])(?=[A-Z])/)
+    .some((word) => DESTRUCTIVE_WORD.test(word));
+}
+
+/**
+ * Mappings for one device. A property that is only settable (no state flag)
+ * still gets a path, as its PUT target: that is how a siren starts sounding
+ * (SONOFF SNZB-09P `siren_on`). Its value appears once Zigbee2MQTT reports
+ * one, and some devices report theirs.
  */
 export function deviceMappings(
   device: Z2mDevice,
   basePath: string,
 ): PathMapping[] {
   const exposes = device.definition?.exposes ?? [];
-  const seen = new Set<string>();
+  const byPath = new Map<string, number>();
   const mappings: PathMapping[] = [];
   for (const expose of flattenExposes(exposes)) {
-    const access = expose.access ?? ACCESS_STATE;
-    if ((access & ACCESS_STATE) === 0) continue;
     const mapping = exposeMapping(expose, basePath);
-    if (seen.has(mapping.path)) continue;
-    seen.add(mapping.path);
-    mappings.push(mapping);
+    if (!mapping.reported) {
+      // Neither reported nor settable: nothing to show and nothing to set.
+      if (!mapping.writable) continue;
+      if (isDestructiveCommand(mapping.property)) continue;
+    }
+    const kept = byPath.get(mapping.path);
+    if (kept === undefined) {
+      byPath.set(mapping.path, mappings.length);
+      mappings.push(mapping);
+    } else if (mapping.reported && !mappings[kept]!.reported) {
+      // A reported value wins its path over a command that shares it.
+      mappings[kept] = mapping;
+    }
   }
   return mappings;
 }
