@@ -127,8 +127,9 @@ of an update when the device asks for one, so it can take hours to show.
 An update travels in blocks of about 50 bytes, and Zigbee2MQTT answers
 block requests at most every 250 ms by default. That keeps a home network
 with a hundred devices responsive, but limits an update to 200 bytes a
-second: a 1 MB image takes well over an hour, and Zigbee2MQTT's time
-estimate assumes exactly that pace. For a Zigbee2MQTT it runs, the plugin
+second: a 1 MB image takes well over an hour. Zigbee2MQTT's first time
+estimate assumes that pace; after about 30 seconds it switches to the
+measured rate. For a Zigbee2MQTT it runs, the plugin
 lowers the interval to 50 ms, Zigbee2MQTT's minimum, with **Firmware update
 block interval (ms)** in the plugin settings
 (`ota.image_block_response_delay`). The device's own pace then sets the
