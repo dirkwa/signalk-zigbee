@@ -1285,8 +1285,14 @@ export class ZigbeeRunner {
               ? "online"
               : "Zigbee2MQTT offline";
         const count = n.devices.length;
+        const updates = n.devices.filter(
+          (d) => d.firmwareUpdate !== undefined,
+        ).length;
         return (
           `${n.id}: ${state}, ${count} device${count === 1 ? "" : "s"}` +
+          (updates > 0
+            ? `, ${updates} firmware update${updates === 1 ? "" : "s"}`
+            : "") +
           unstableNote(n)
         );
       });

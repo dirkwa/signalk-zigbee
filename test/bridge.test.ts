@@ -422,6 +422,208 @@ describe("ZigbeeBridge", () => {
     });
   });
 
+  describe("firmware updates", () => {
+    const AVAILABLE = {
+      installed_version: 4356,
+      latest_version: 4608,
+      state: "available",
+      latest_release_notes: "Added 5 new alert sounds.",
+    };
+
+    function firmware(name = "Salon") {
+      return bridge.status()[0]!.devices.find((d) => d.friendlyName === name)
+        ?.firmwareUpdate;
+    }
+
+    it("shows a pending update from the device's state", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+      mqtt.deliver(`${BASE}/Salon`, { temperature: 20, update: AVAILABLE });
+      expect(firmware()).toEqual({
+        state: "available",
+        installedVersion: 4356,
+        latestVersion: 4608,
+        releaseNotes: "Added 5 new alert sounds.",
+      });
+
+      mqtt.deliver(`${BASE}/Salon`, {
+        update: { ...AVAILABLE, state: "updating", progress: 42.5 },
+      });
+      expect(firmware()).toMatchObject({ state: "updating", progress: 42.5 });
+
+      // Done: Zigbee2MQTT goes back to idle.
+      mqtt.deliver(`${BASE}/Salon`, {
+        update: {
+          installed_version: 4608,
+          latest_version: 4608,
+          state: "idle",
+        },
+      });
+      expect(firmware()).toBeUndefined();
+    });
+
+    it("keeps it through states without an update block", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+      mqtt.deliver(`${BASE}/Salon`, { update: AVAILABLE });
+      mqtt.deliver(`${BASE}/Salon`, { temperature: 21 });
+      expect(firmware()?.state).toBe("available");
+    });
+
+    it("takes it from a state that arrived before the device list", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/Salon`, { update: AVAILABLE });
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+      expect(firmware()?.state).toBe("available");
+    });
+
+    it("takes it from the state of an offline device", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+      mqtt.deliver(`${BASE}/Salon/availability`, { state: "offline" });
+      mqtt.deliver(`${BASE}/Salon`, { update: AVAILABLE });
+      expect(firmware()?.state).toBe("available");
+    });
+
+    it("forgets it when another device takes the name", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+      mqtt.deliver(`${BASE}/Salon`, { update: AVAILABLE });
+      mqtt.deliver(`${BASE}/bridge/devices`, [
+        sensor("Salon", "0x0000000000000b0b"),
+      ]);
+      expect(firmware()).toBeUndefined();
+    });
+
+    it("follows a rename in Zigbee2MQTT's order", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+      mqtt.deliver(`${BASE}/Salon`, { update: AVAILABLE });
+      // The old topic is cleared, the list follows, then the state under
+      // the new name, update block included.
+      mqtt.emit("message", `${BASE}/Salon`, Buffer.alloc(0));
+      expect(firmware()).toBeUndefined();
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Cockpit")]);
+      mqtt.deliver(`${BASE}/Cockpit`, { update: AVAILABLE });
+      expect(firmware("Cockpit")?.state).toBe("available");
+    });
+
+    describe("after an MQTT gap", () => {
+      const OTHER = "0x0000000000000b0b";
+
+      function gap() {
+        makeBridge();
+        mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+        mqtt.deliver(`${BASE}/Salon`, { update: AVAILABLE });
+        mqtt.emit("close");
+        mqtt.emit("connect");
+      }
+
+      it("keeps the update of a device that kept its name", () => {
+        gap();
+        mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+        expect(firmware()?.state).toBe("available");
+      });
+
+      it("keeps the update the new owner of a name reported", () => {
+        gap();
+        mqtt.deliver(`${BASE}/Salon`, {
+          update: { ...AVAILABLE, latest_version: 9999 },
+        });
+        mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon", OTHER)]);
+        expect(firmware()?.latestVersion).toBe(9999);
+      });
+
+      it("drops an update reported before the first list", () => {
+        makeBridge();
+        mqtt.deliver(`${BASE}/Salon`, { update: AVAILABLE });
+        mqtt.emit("close");
+        mqtt.emit("connect");
+        // Meanwhile another device took the name; it has no update.
+        mqtt.deliver(`${BASE}/Salon`, { temperature: 1 });
+        mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon", OTHER)]);
+        expect(firmware()).toBeUndefined();
+      });
+
+      it("drops the old owner's update when only an offline mark came", () => {
+        gap();
+        mqtt.deliver(`${BASE}/Salon/availability`, { state: "offline" });
+        mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon", OTHER)]);
+        expect(firmware()).toBeUndefined();
+      });
+    });
+
+    it("keeps a bounded number for names that are not devices", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+      mqtt.deliver(`${BASE}/Salon`, { update: AVAILABLE });
+      for (let i = 0; i < 1000; i++) {
+        mqtt.deliver(`${BASE}/group${i}`, { update: AVAILABLE });
+      }
+      expect(firmware()?.state).toBe("available");
+      const kept = (
+        bridge as unknown as {
+          networks: Map<string, { firmware: Map<string, unknown> }>;
+        }
+      ).networks.get(BASE)!.firmware.size;
+      expect(kept).toBeLessThan(1000);
+    });
+
+    it("takes an update block it cannot read as no update", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+      mqtt.deliver(`${BASE}/Salon`, { update: { state: "available" } });
+      expect(firmware()).toEqual({ state: "available" });
+      mqtt.deliver(`${BASE}/Salon`, { update: { state: "unknown" } });
+      expect(firmware()).toBeUndefined();
+      mqtt.deliver(`${BASE}/Salon`, { update: AVAILABLE });
+      mqtt.deliver(`${BASE}/Salon`, { update: null });
+      expect(firmware()).toBeUndefined();
+    });
+
+    it("shortens long release notes", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+      mqtt.deliver(`${BASE}/Salon`, {
+        update: { ...AVAILABLE, latest_release_notes: "x".repeat(5000) },
+      });
+      expect(firmware()?.releaseNotes).toHaveLength(1001);
+    });
+
+    it("reports a change of state, not each step of progress", () => {
+      let changes = 0;
+      bridge = new ZigbeeBridge(app, {
+        url: "mqtt://127.0.0.1:1883",
+        networks: [{ id: "main", baseTopic: BASE }],
+        pathTemplate: "zigbee.{network}.{name}",
+        overrides: [],
+        connect: () => mqtt,
+        onChange: () => changes++,
+      });
+      bridge.start();
+      mqtt.emit("connect");
+      // Before the list, the list's own report covers it.
+      let before = changes;
+      mqtt.deliver(`${BASE}/Salon`, { update: AVAILABLE });
+      expect(changes).toBe(before);
+      mqtt.deliver(`${BASE}/bridge/devices`, [sensor("Salon")]);
+      mqtt.deliver(`${BASE}/Salon`, { update: { state: "idle" } });
+      before = changes;
+      mqtt.deliver(`${BASE}/Salon`, { update: AVAILABLE });
+      expect(changes).toBe(before + 1);
+      mqtt.deliver(`${BASE}/Salon`, { update: AVAILABLE });
+      mqtt.deliver(`${BASE}/Salon`, { temperature: 20 });
+      expect(changes).toBe(before + 1);
+      mqtt.deliver(`${BASE}/Salon`, {
+        update: { ...AVAILABLE, state: "updating", progress: 1 },
+      });
+      mqtt.deliver(`${BASE}/Salon`, {
+        update: { ...AVAILABLE, state: "updating", progress: 2 },
+      });
+      expect(changes).toBe(before + 2);
+    });
+  });
+
   it("forgets the bridge state when the broker connection drops", () => {
     makeBridge();
     mqtt.emit("connect");
