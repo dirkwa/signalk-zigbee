@@ -120,7 +120,8 @@ and the network map; a Zigbee2MQTT that runs elsewhere is opened directly.
 
 The device list shows a picture of each device, as the Zigbee2MQTT
 interface does: an icon set for the device in Zigbee2MQTT, else the
-picture of its model from zigbee2mqtt.io. The plugin fetches those
+picture of its model from zigbee2mqtt.io, else its vendor's logo there
+for a device Zigbee2MQTT does not support natively. The plugin fetches those
 pictures while the page is open and keeps them in
 `plugin-config-data/signalk-zigbee/image-cache/`, so once seen they show
 without internet. A device without one shows a neutral picture; while the

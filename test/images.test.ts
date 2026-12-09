@@ -19,11 +19,11 @@ const PNG = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01,
 ]);
 
-function answer(status: number, body: Buffer = PNG) {
+function answer(status: number, body: Buffer = PNG, withLength = true) {
   return {
     status,
-    headers: { get: () => String(body.length) },
-    arrayBuffer: () => Promise.resolve(new Uint8Array(body).buffer),
+    headers: { get: () => (withLength ? String(body.length) : null) },
+    body: new Blob([new Uint8Array(body)]).stream(),
   };
 }
 
@@ -90,6 +90,13 @@ describe("deviceImageUrls", () => {
       deviceImageUrls(API, "main", {
         model: "A",
         source: "native",
+        icon: "device_icons/0a1b2c.svg+xml",
+      })[0],
+    ).toBe(`${API}/networks/main/device-icons/0a1b2c.svg%2Bxml`);
+    expect(
+      deviceImageUrls(API, "main", {
+        model: "A",
+        source: "native",
         icon: "https://example.org/x.png",
       })[0],
     ).toBe("https://example.org/x.png");
@@ -143,6 +150,15 @@ describe("readDeviceIcon", () => {
     join(dir, "networks", "main", "device_icons", "ab12.svg"),
     "<svg/>",
   );
+
+  it("reads an SVG icon under the name Zigbee2MQTT gives it", async () => {
+    writeFileSync(
+      join(dir, "networks", "main", "device_icons", "cd34.svg+xml"),
+      "<svg/>",
+    );
+    const icon = await readDeviceIcon(dir, "main", "cd34.svg+xml");
+    expect(icon?.type).toBe("image/svg+xml");
+  });
 
   it("reads an icon Zigbee2MQTT saved", async () => {
     const icon = await readDeviceIcon(dir, "main", "ab12.svg");
@@ -219,6 +235,17 @@ describe("ImageCache", () => {
     expect(calls).toBe(2);
   });
 
+  it("refuses a picture that is too large", async () => {
+    for (const withLength of [true, false]) {
+      const { fetch } = fakeFetch(() =>
+        answer(200, Buffer.alloc(3 * 1024 * 1024), withLength),
+      );
+      expect(
+        await new ImageCache(newDir(), { fetch }).get("devices", "x.png"),
+      ).toBeUndefined();
+    }
+  });
+
   it("refuses an answer that is not a PNG", async () => {
     const dir = newDir();
     const { fetch } = fakeFetch(() =>
@@ -229,18 +256,27 @@ describe("ImageCache", () => {
     ).toBeUndefined();
   });
 
-  it("keeps serving an old picture it could not refresh", async () => {
+  it("serves an old picture at once and refreshes it behind", async () => {
     const dir = newDir();
     const { fetch } = fakeFetch(() => answer(200));
     await new ImageCache(dir, { fetch }).get("devices", "x.png");
     const later = Date.now() + IMAGE_MAX_AGE_MS + 1;
-    const { fetch: missing, urls } = fakeFetch(() => answer(404));
-    const body = await new ImageCache(dir, {
-      fetch: missing,
-      now: () => later,
-    }).get("devices", "x.png");
-    expect(urls).toHaveLength(1);
+    let release: (() => void) | undefined;
+    const urls: string[] = [];
+    const slow: FetchLike = (url) => {
+      urls.push(url);
+      return new Promise((resolve) => {
+        release = () => resolve(answer(404));
+      });
+    };
+    const cache = new ImageCache(dir, { fetch: slow, now: () => later });
+    const body = await cache.get("devices", "x.png");
     expect(body?.equals(PNG)).toBe(true);
+    expect(urls).toHaveLength(1);
+    // A second look while the refresh hangs does not start another.
+    await cache.get("devices", "x.png");
+    expect(urls).toHaveLength(1);
+    release?.();
   });
 
   it("never asks for a name that is not a picture", async () => {

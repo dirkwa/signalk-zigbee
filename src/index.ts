@@ -111,12 +111,23 @@ export default function createPlugin(app: ServerAPI): Plugin {
       // — a picture from zigbee2mqtt.io, kept on disk for offline use.
       readonly.get("/api/images/:kind/:file", (req, res) => {
         const kind = req.params.kind ?? "";
-        if (!isImageKind(kind)) {
+        const file = req.params.file ?? "";
+        // Only pictures of paired devices, so a client cannot make the
+        // server fetch, or remember, any name it likes.
+        const url = `/plugins/${PLUGIN_ID}/api/images/${kind}/${encodeURIComponent(file)}`;
+        if (
+          !isImageKind(kind) ||
+          !runner
+            .status()
+            .networks.some((net) =>
+              net.devices.some((d) => d.images.includes(url)),
+            )
+        ) {
           noImage(res);
           return;
         }
         images ??= new ImageCache(join(app.getDataDirPath(), "image-cache"));
-        images.get(kind, req.params.file ?? "").then(
+        images.get(kind, file).then(
           (body) => (body ? sendImage(res, body, "image/png") : noImage(res)),
           () => noImage(res),
         );

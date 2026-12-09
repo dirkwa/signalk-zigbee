@@ -611,14 +611,6 @@
         const z2mLink =
           net.phase === "running" && net.managed !== false ? frontend : null;
         const updates = net.devices.filter((d) => d.firmwareUpdate).length;
-        const present = new Set(
-          net.devices.map((d) => `${net.id}/${d.ieeeAddress}`),
-        );
-        for (const key of pictures.keys()) {
-          if (key.startsWith(`${net.id}/`) && !present.has(key)) {
-            pictures.delete(key);
-          }
-        }
         const rows = net.devices.map((d) =>
           el(
             "tr",
@@ -750,6 +742,14 @@
       function render(status) {
         if (!status) return;
         lastStatus = status;
+        const present = new Set(
+          status.networks.flatMap((net) =>
+            net.devices.map((d) => `${net.id}/${d.ieeeAddress}`),
+          ),
+        );
+        for (const key of pictures.keys()) {
+          if (!present.has(key)) pictures.delete(key);
+        }
         if (status.version) {
           document.getElementById("version").textContent = `v${status.version}`;
         }
