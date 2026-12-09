@@ -53,9 +53,10 @@ export interface PathMeta {
   renderer?: PathRenderer;
   /**
    * The values the device takes, for an enum property: a client that sets
-   * the path can offer these instead of free text.
+   * the path can offer these instead of free text. `null` clears a list
+   * the path had before: Signal K merges metadata and drops no field.
    */
-  enum?: string[];
+  enum?: string[] | null;
   /**
    * Zigbee devices report on change, so a quiet value is not a stale one:
    * signalk-server's staleness check only times out `periodic` paths.

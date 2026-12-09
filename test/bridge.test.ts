@@ -621,6 +621,58 @@ describe("ZigbeeBridge", () => {
     });
   });
 
+  describe("value lists in the metadata", () => {
+    function device(values: unknown[]) {
+      return {
+        ieee_address: "0xa4c1382db7b60000",
+        friendly_name: "Siren",
+        type: "Router",
+        supported: true,
+        definition: {
+          model: "SNZB-09P",
+          vendor: "SONOFF",
+          exposes: [
+            {
+              type: "enum",
+              name: "alarm_sound_type",
+              property: "alarm_sound_type",
+              access: 7,
+              values,
+            },
+          ],
+        },
+      };
+    }
+
+    /** The metadata the last device list sent for the sound path. */
+    function lastMeta(): Record<string, unknown> | undefined {
+      for (const delta of [...app.deltas].reverse()) {
+        for (const update of delta.updates) {
+          const entry = (
+            (update.meta ?? []) as {
+              path: string;
+              value: Record<string, unknown>;
+            }[]
+          ).find((m) => m.path === "zigbee.main.siren.alarmSoundType");
+          if (entry !== undefined) return entry.value;
+        }
+      }
+      return undefined;
+    }
+
+    it("clears a list once the path stops having one", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [device(["siren_classic"])]);
+      expect(lastMeta()?.enum).toEqual(["siren_classic"]);
+      // The device's values turned numeric: no list, and the old one goes.
+      mqtt.deliver(`${BASE}/bridge/devices`, [device([1, 2])]);
+      expect(lastMeta()).toHaveProperty("enum", null);
+      // Cleared once; later lists leave the field out again.
+      mqtt.deliver(`${BASE}/bridge/devices`, [device([1, 2])]);
+      expect(lastMeta()).not.toHaveProperty("enum");
+    });
+  });
+
   it("opens pairing through the bridge request API", async () => {
     makeBridge();
     const opened = bridge.permitJoin("main", 254);

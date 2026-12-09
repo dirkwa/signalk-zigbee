@@ -421,6 +421,8 @@ export class ZigbeeBridge {
   private readonly paths = new Map<string, PathTarget>();
   /** Paths a PUT handler was registered for; the server cannot unregister. */
   private readonly putPaths = new Set<string>();
+  /** Paths whose metadata this bridge gave a value list (`meta.enum`). */
+  private readonly enumPaths = new Set<string>();
   /**
    * Paths that hold a value from this bridge. A command path is emptied
    * only if it is in here: `identify` never gets a value, and a null would
@@ -1167,7 +1169,7 @@ export class ZigbeeBridge {
         }
         entry.mappings.push(mapping);
         this.paths.set(mapping.path, { network: net, entry, mapping });
-        meta.push({ path: mapping.path, value: mapping.meta });
+        meta.push({ path: mapping.path, value: this.withEnumCleared(mapping) });
         if (mapping.writable) this.ensurePutHandler(mapping.path);
       }
       this.app.debug(
@@ -1283,6 +1285,20 @@ export class ZigbeeBridge {
 
   private source(net: NetworkState): string {
     return `${PLUGIN_ID}.${net.id}`;
+  }
+
+  /**
+   * A path that had a value list and has none now (another expose, or a
+   * device whose values turned numeric) says so, or Signal K would keep
+   * offering the old values.
+   */
+  private withEnumCleared(mapping: PathMapping): PathMeta {
+    if (mapping.meta.enum) {
+      this.enumPaths.add(mapping.path);
+      return mapping.meta;
+    }
+    if (!this.enumPaths.delete(mapping.path)) return mapping.meta;
+    return { ...mapping.meta, enum: null };
   }
 
   private ensurePutHandler(path: string): void {

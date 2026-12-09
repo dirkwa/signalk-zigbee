@@ -190,7 +190,10 @@ through unchanged and are named in the path metadata. On/off values become
 `true`/`false`. A property with a fixed set of named values lists them in
 the path metadata (`meta.enum`), so a client can offer a choice instead of free
 text: the siren's `alarmSoundType`, for example, lists `siren_classic`,
-`tone_chirp` and the rest.
+`tone_chirp` and the rest. A path that stops having such a list while
+the plugin runs gets `enum: null`, which clears the old one; across a
+plugin restart the old list stays until Signal K restarts, as other
+metadata does.
 Composite and list properties (a light's `color` with its `x`/`y`, a
 schedule, the OTA `update` block) are not mapped; use the Zigbee2MQTT
 interface for those.
