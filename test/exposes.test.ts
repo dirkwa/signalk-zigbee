@@ -159,6 +159,25 @@ describe("SNZB-02D", () => {
     expect(() => units.fromSk("kelvin")).toThrow(/celsius, fahrenheit/);
   });
 
+  it("lists an enum's values in the metadata", () => {
+    expect(byProperty("temperature_units").meta.enum).toEqual([
+      "celsius",
+      "fahrenheit",
+    ]);
+    expect(byProperty("temperature").meta.enum).toBeUndefined();
+    // Signal K's enum holds names; numbers would need an id/name pair.
+    const numeric = exposeMapping(
+      { type: "enum", property: "level", access: 3, values: [1, 2] },
+      "x",
+    );
+    expect(numeric.meta.enum).toBeUndefined();
+    const empty = exposeMapping(
+      { type: "enum", property: "mode", access: 3, values: [] },
+      "x",
+    );
+    expect(empty.meta.enum).toBeUndefined();
+  });
+
   it("passes units without an SI counterpart through", () => {
     const illuminance = exposeMapping(
       { type: "numeric", property: "illuminance", access: 1, unit: "lx" },

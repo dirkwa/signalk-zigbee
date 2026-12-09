@@ -49,6 +49,7 @@ import {
 import {
   COORDINATOR_DEVICE,
   ensureZ2mFiles,
+  enumPathsFile,
   mosquittoContainer,
   MOSQUITTO_CONTAINER,
   MOSQUITTO_DATA_MOUNT,
@@ -548,6 +549,7 @@ export class ZigbeeRunner {
         this.report();
       },
       managed: settings.manageContainers,
+      enumPaths: enumPathsFile(this.app.getDataDirPath()),
     });
     this.bridge.start();
   }

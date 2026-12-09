@@ -77,6 +77,17 @@ export interface BridgeOptions {
    * Zigbee2MQTT on its own; a Zigbee2MQTT run elsewhere may serve others.
    */
   managed?: boolean;
+  /**
+   * Keeps the paths given a value list across plugin restarts: Signal K
+   * keeps a list until it restarts itself, so one a path lost while the
+   * plugin was down must still be cleared.
+   */
+  enumPaths?: PathListStore;
+}
+
+export interface PathListStore {
+  load(): string[];
+  save(paths: readonly string[]): void;
 }
 
 /** A refused request, with the HTTP status that describes it. */
@@ -481,6 +492,9 @@ export class ZigbeeBridge {
   private readonly paths = new Map<string, PathTarget>();
   /** Paths a PUT handler was registered for; the server cannot unregister. */
   private readonly putPaths = new Set<string>();
+  /** Paths whose metadata was given a value list (`meta.enum`). */
+  private readonly enumPaths: Set<string>;
+  private enumPathsChanged = false;
   /**
    * Paths that hold a value from this bridge. A command path is emptied
    * only if it is in here: `identify` never gets a value, and a null would
@@ -497,6 +511,7 @@ export class ZigbeeBridge {
     private readonly app: BridgeApp,
     private readonly options: BridgeOptions,
   ) {
+    this.enumPaths = new Set(options.enumPaths?.load() ?? []);
     for (const net of options.networks) {
       this.networks.set(net.baseTopic, {
         ...net,
@@ -1265,7 +1280,7 @@ export class ZigbeeBridge {
         }
         entry.mappings.push(mapping);
         this.paths.set(mapping.path, { network: net, entry, mapping });
-        meta.push({ path: mapping.path, value: mapping.meta });
+        meta.push({ path: mapping.path, value: this.withEnumCleared(mapping) });
         if (mapping.writable) this.ensurePutHandler(mapping.path);
       }
       this.app.debug(
@@ -1274,6 +1289,17 @@ export class ZigbeeBridge {
       );
     }
 
+    if (this.enumPathsChanged) {
+      try {
+        this.options.enumPaths?.save([...this.enumPaths]);
+        // Only once saved: a failed save is tried again with the next list.
+        this.enumPathsChanged = false;
+      } catch (err) {
+        this.app.debug(
+          `saving the value-list paths failed: ${(err as Error).message}`,
+        );
+      }
+    }
     if (meta.length > 0) {
       this.app.handleMessage(PLUGIN_ID, {
         updates: [{ $source: this.source(net), meta }],
@@ -1390,6 +1416,24 @@ export class ZigbeeBridge {
 
   private source(net: NetworkState): string {
     return `${PLUGIN_ID}.${net.id}`;
+  }
+
+  /**
+   * A path that had a value list and has none now (another expose, or a
+   * device whose values turned numeric) says so, or Signal K would keep
+   * offering the old values.
+   */
+  private withEnumCleared(mapping: PathMapping): PathMeta {
+    if (mapping.meta.enum) {
+      if (!this.enumPaths.has(mapping.path)) {
+        this.enumPaths.add(mapping.path);
+        this.enumPathsChanged = true;
+      }
+      return mapping.meta;
+    }
+    if (!this.enumPaths.delete(mapping.path)) return mapping.meta;
+    this.enumPathsChanged = true;
+    return { ...mapping.meta, enum: null };
   }
 
   private ensurePutHandler(path: string): void {
