@@ -14,7 +14,7 @@ and an MQTT broker for you, as containers.
 ## What you need
 
 - A Signal K server with
-  [signalk-container](https://www.npmjs.com/package/signalk-container) 1.37
+  [signalk-container](https://www.npmjs.com/package/signalk-container) 1.37.3
   or later, and Podman or Docker.
 - A Zigbee coordinator: the radio that runs your Zigbee network. Pick one of
   the two below.
