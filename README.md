@@ -144,6 +144,12 @@ five seconds). A new device is named after its IEEE address; admins can
 **Rename** it right in the device list. The full Zigbee2MQTT interface is
 linked from the same page, for OTA updates and the network map.
 
+When Zigbee2MQTT has a firmware update for a device, the device list marks
+it, with the release notes as a tooltip and, for a Zigbee2MQTT the plugin
+runs, a link to Zigbee2MQTT's OTA page, and the plugin status counts it (`main: online, 2 devices, 1
+firmware update`). Installing stays with Zigbee2MQTT. Zigbee2MQTT learns
+of an update when the device asks for one, so it can take hours to show.
+
 Pairing needs Zigbee2MQTT online. While it is offline, **Allow pairing**
 answers at once, with the error Zigbee2MQTT logged right before going
 offline if there was one. When Zigbee2MQTT restarted or lost its
@@ -189,8 +195,8 @@ ratio as a number. Units without an SI counterpart (lx, ppm) pass
 through unchanged and are named in the path metadata. On/off values become
 `true`/`false`.
 Composite and list properties (a light's `color` with its `x`/`y`, a
-schedule, the OTA `update` block) are not mapped; use the Zigbee2MQTT
-interface for those.
+schedule, the OTA `update` block) are not mapped to paths; use the
+Zigbee2MQTT interface for those.
 
 A PUT is converted back to Zigbee2MQTT's units and sent as a `/set` request.
 A command that Zigbee2MQTT can only set gets a path as well, as the target

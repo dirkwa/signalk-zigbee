@@ -90,6 +90,20 @@ export class BridgeRequestError extends Error {
   }
 }
 
+/**
+ * A firmware update Zigbee2MQTT has for a device, from the `update` block
+ * in the device's state. Only pending ones are kept: available, scheduled
+ * or in progress.
+ */
+export interface FirmwareUpdate {
+  state: "available" | "scheduled" | "updating";
+  installedVersion?: number;
+  latestVersion?: number;
+  releaseNotes?: string;
+  /** Percent done, while updating. */
+  progress?: number;
+}
+
 export interface DeviceStatus {
   ieeeAddress: string;
   friendlyName: string;
@@ -99,6 +113,7 @@ export interface DeviceStatus {
   basePath: string;
   enabled: boolean;
   paths: { path: string; writable: boolean; units?: string }[];
+  firmwareUpdate?: FirmwareUpdate;
 }
 
 export interface NetworkStatus {
@@ -173,6 +188,8 @@ interface NetworkState extends BridgeNetwork {
   held: Map<string, ReportedState>;
   /** The newest last_seen of each device so far (ms since the epoch). */
   lastSeen: Map<string, number>;
+  /** Pending firmware updates, by friendly name. */
+  firmware: Map<string, FirmwareUpdate>;
   /** Whether Zigbee2MQTT still has to restart for availability to start. */
   restart: "none" | "needed" | "requested";
   /** Timed retries of that restart so far; see `retryRestartLater`. */
@@ -188,6 +205,11 @@ interface NetworkState extends BridgeNetwork {
   awaitingList: boolean;
   /** Names whose offline mark or held state came after that gap. */
   afterGap: Set<string>;
+  /**
+   * Names whose firmware report came after that gap. Kept apart from
+   * `afterGap`: an offline mark says nothing about whose update it is.
+   */
+  firmwareAfterGap: Set<string>;
   /** Names that came back online in that gap, released after the list. */
   releaseAfterList: Set<string>;
 }
@@ -309,6 +331,44 @@ function offlineMessage(net: NetworkState): string {
 function countRecent(times: number[], now = monotonic()): number {
   while (times.length > 0 && times[0]! < now - RECENT_MS) times.shift();
   return times.length;
+}
+
+const PENDING_UPDATE = new Set(["available", "scheduled", "updating"]);
+/** Release notes are shown as a tooltip; some vendors write pages. */
+const MAX_RELEASE_NOTES_LENGTH = 1000;
+
+/**
+ * Zigbee2MQTT's `update` block, as a pending update; undefined when there
+ * is none (`idle`) or the block is not one.
+ */
+function firmwareUpdate(value: unknown): FirmwareUpdate | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const block = value as Record<string, unknown>;
+  const state = block.state;
+  if (typeof state !== "string" || !PENDING_UPDATE.has(state)) {
+    return undefined;
+  }
+  const update: FirmwareUpdate = {
+    state: state as FirmwareUpdate["state"],
+  };
+  if (typeof block.installed_version === "number") {
+    update.installedVersion = block.installed_version;
+  }
+  if (typeof block.latest_version === "number") {
+    update.latestVersion = block.latest_version;
+  }
+  if (
+    typeof block.latest_release_notes === "string" &&
+    block.latest_release_notes !== ""
+  ) {
+    const notes = block.latest_release_notes;
+    update.releaseNotes =
+      notes.length > MAX_RELEASE_NOTES_LENGTH
+        ? `${notes.slice(0, MAX_RELEASE_NOTES_LENGTH)}…`
+        : notes;
+  }
+  if (typeof block.progress === "number") update.progress = block.progress;
+  return update;
 }
 
 /**
@@ -453,12 +513,14 @@ export class ZigbeeBridge {
         offline: new Set(),
         held: new Map(),
         lastSeen: new Map(),
+        firmware: new Map(),
         restart: "none",
         restartTries: 0,
         restartTimer: undefined,
         restartRequiredKnown: false,
         awaitingList: false,
         afterGap: new Set(),
+        firmwareAfterGap: new Set(),
         releaseAfterList: new Set(),
       });
     }
@@ -502,10 +564,15 @@ export class ZigbeeBridge {
         net.lastSeen.clear();
         net.awaitingList = true;
         net.afterGap.clear();
+        net.firmwareAfterGap.clear();
         net.releaseAfterList.clear();
         // States kept before this gap may belong to whoever had a name then;
         // the broker replays the retained ones.
         net.earlyState.clear();
+        // So may an update reported for a name the list did not have yet.
+        for (const name of net.firmware.keys()) {
+          if (!net.devices.has(name)) net.firmware.delete(name);
+        }
       }
       this.options.onChange?.();
     });
@@ -594,6 +661,7 @@ export class ZigbeeBridge {
           writable: mapping.writable,
           units: mapping.meta.units,
         })),
+        firmwareUpdate: net.firmware.get(entry.device.friendly_name),
       })),
     }));
   }
@@ -824,7 +892,17 @@ export class ZigbeeBridge {
       // An empty retained message clears the topic, e.g. after a rename.
       net.earlyState.delete(rest);
       net.held.delete(rest);
+      this.noteFirmware(net, rest, undefined);
       return;
+    }
+    // Even a state that waits below tells what Zigbee2MQTT has for the
+    // device's firmware.
+    if ("update" in body) {
+      this.noteFirmware(
+        net,
+        rest,
+        firmwareUpdate((body as { update?: unknown }).update),
+      );
     }
     const state: ReportedState = {
       body: body as Record<string, unknown>,
@@ -860,6 +938,26 @@ export class ZigbeeBridge {
       return;
     }
     this.deliverState(net, rest, state);
+  }
+
+  /** Keeps a device's pending firmware update, or forgets it. */
+  private noteFirmware(
+    net: NetworkState,
+    name: string,
+    update: FirmwareUpdate | undefined,
+  ): void {
+    const before = net.firmware.get(name);
+    if (net.awaitingList) net.firmwareAfterGap.add(name);
+    if (update === undefined) {
+      net.firmware.delete(name);
+    } else {
+      remember(net.firmware, name, update, (n) => net.devices.has(n));
+    }
+    // Progress alone changes nothing the status line shows, and a name the
+    // device list does not have yet is not in it: the list reports itself.
+    if (before?.state !== update?.state && net.devices.has(name)) {
+      this.options.onChange?.();
+    }
   }
 
   /** Emits a device's state, or keeps it until the device list names it. */
@@ -1207,6 +1305,7 @@ export class ZigbeeBridge {
     const release = net.awaitingList ? [...net.releaseAfterList] : [];
     net.awaitingList = false;
     net.afterGap.clear();
+    net.firmwareAfterGap.clear();
     net.releaseAfterList.clear();
     for (const [name, entry] of net.devices) {
       const early = net.earlyState.get(name);
@@ -1228,8 +1327,9 @@ export class ZigbeeBridge {
 
   /**
    * What is kept per friendly name (offline mark, held state, newest
-   * last_seen) belongs to the device that had the name. It goes with a
-   * device that left the list, or whose name another device now has.
+   * last_seen, pending firmware update) belongs to the device that had the
+   * name. It goes with a device that left the list, or whose name another
+   * device now has.
    */
   private forgetOtherDevices(
     net: NetworkState,
@@ -1249,6 +1349,13 @@ export class ZigbeeBridge {
       net.offline.delete(name);
       net.held.delete(name);
       net.lastSeen.delete(name);
+    }
+    for (const name of net.firmware.keys()) {
+      const now = net.devices.get(name)?.device.ieee_address;
+      const was = previousIeee.get(name);
+      if (now !== undefined && (was === undefined || was === now)) continue;
+      if (now !== undefined && net.firmwareAfterGap.has(name)) continue;
+      net.firmware.delete(name);
     }
   }
 

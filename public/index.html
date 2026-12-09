@@ -87,6 +87,10 @@
       .bad {
         color: var(--bad);
       }
+      .update {
+        color: var(--warn);
+        font-size: 0.9em;
+      }
       .actions {
         margin-left: auto;
         display: flex;
@@ -204,6 +208,47 @@
           if (child != null) node.append(child);
         }
         return node;
+      }
+
+      // Zigbee2MQTT's interface routes by hash, so its OTA page is #/ota.
+      function firmwareNote(update, frontend) {
+        if (!update) return null;
+        const label =
+          update.state === "updating"
+            ? `Updating firmware${
+                typeof update.progress === "number"
+                  ? ` (${Math.round(update.progress)} %)`
+                  : ""
+              }`
+            : update.state === "scheduled"
+              ? "Firmware update scheduled"
+              : "Firmware update available";
+        const versions =
+          update.installedVersion !== undefined &&
+          update.latestVersion !== undefined
+            ? `Version ${update.installedVersion} → ${update.latestVersion}`
+            : "";
+        const title = [versions, update.releaseNotes]
+          .filter(Boolean)
+          .join("\n\n");
+        const attrs = { class: "update" };
+        if (title) attrs.title = title;
+        return el(
+          "div",
+          {},
+          frontend
+            ? el(
+                "a",
+                {
+                  ...attrs,
+                  href: `${frontend}#/ota`,
+                  target: "_blank",
+                  rel: "noopener",
+                },
+                label,
+              )
+            : el("span", attrs, label),
+        );
       }
 
       function stateOf(net, brokerConnected) {
@@ -473,12 +518,21 @@
         pair.onclick = () =>
           permitJoin(net.id, pairingLeft(net.id) > 0 ? 0 : 254, pair);
         const pairingLine = el("span", { "data-pairing": net.id });
+        // Only a Zigbee2MQTT the plugin runs has its interface linked.
+        const z2mLink =
+          net.phase === "running" && net.managed !== false ? frontend : null;
+        const updates = net.devices.filter((d) => d.firmwareUpdate).length;
         const rows = net.devices.map((d) =>
           el(
             "tr",
             {},
             deviceCell(net, d),
-            el("td", {}, [d.vendor, d.model].filter(Boolean).join(" ")),
+            el(
+              "td",
+              {},
+              [d.vendor, d.model].filter(Boolean).join(" "),
+              firmwareNote(d.firmwareUpdate, z2mLink),
+            ),
             el(
               "td",
               {},
@@ -504,6 +558,13 @@
                 ? `espOS ${net.coordinatorAddress || ""}`
                 : "USB",
             ),
+            updates > 0
+              ? el(
+                  "span",
+                  { class: "update" },
+                  `${updates} firmware update${updates === 1 ? "" : "s"}`,
+                )
+              : null,
             el(
               "span",
               { class: "actions" },
