@@ -10,10 +10,17 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ContainerConfig } from "signalk-container-helper";
+import type { PathListStore } from "./bridge.js";
 import {
   baseTopic,
   MOSQUITTO_IMAGE,
@@ -454,4 +461,29 @@ export function coordinatorLinkError(text: string): boolean {
   return /after \d+ ?ms|Failure send|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ETIMEDOUT/i.test(
     text,
   );
+}
+
+/**
+ * The paths given a value list, in `enum-paths.json` in the plugin's data
+ * directory. A missing or unreadable file reads as none.
+ */
+export function enumPathsFile(dir: string): PathListStore {
+  const file = join(dir, "enum-paths.json");
+  return {
+    load: () => {
+      try {
+        const list: unknown = JSON.parse(readFileSync(file, "utf8"));
+        return Array.isArray(list)
+          ? list.filter((p): p is string => typeof p === "string")
+          : [];
+      } catch {
+        return [];
+      }
+    },
+    save: (paths) => {
+      const tmp = `${file}.tmp`;
+      writeFileSync(tmp, `${JSON.stringify([...paths].sort(), null, 2)}\n`);
+      renameSync(tmp, file);
+    },
+  };
 }

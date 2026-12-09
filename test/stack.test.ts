@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { applyDefaults } from "../src/config.js";
 import {
+  enumPathsFile,
   containerGone,
   ensureZ2mFiles,
   exitCheckNeeded,
@@ -316,5 +317,24 @@ describe("usbCoordinatorProblem", () => {
     const problem = usbCoordinatorProblem(USB, undefined, false);
     expect(problem).toMatch(/unplugged, or not passed to its container/);
     expect(problem).toContain("signalk hardware rescan");
+  });
+});
+
+describe("enumPathsFile", () => {
+  it("keeps the paths across instances", () => {
+    const dir = mkdtempSync(join(tmpdir(), "skz-"));
+    expect(enumPathsFile(dir).load()).toEqual([]);
+    enumPathsFile(dir).save(["b.path", "a.path"]);
+    expect(enumPathsFile(dir).load()).toEqual(["a.path", "b.path"]);
+  });
+
+  it("reads a broken file as no paths", () => {
+    const dir = mkdtempSync(join(tmpdir(), "skz-"));
+    writeFileSync(join(dir, "enum-paths.json"), "{not json");
+    expect(enumPathsFile(dir).load()).toEqual([]);
+    writeFileSync(join(dir, "enum-paths.json"), '{"a": 1}');
+    expect(enumPathsFile(dir).load()).toEqual([]);
+    writeFileSync(join(dir, "enum-paths.json"), '["a.path", 3]');
+    expect(enumPathsFile(dir).load()).toEqual(["a.path"]);
   });
 });
