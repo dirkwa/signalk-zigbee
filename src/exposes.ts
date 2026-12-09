@@ -52,6 +52,11 @@ export interface PathMeta {
   units?: string;
   renderer?: PathRenderer;
   /**
+   * The values the device takes, for an enum property: a client that sets
+   * the path can offer these instead of free text.
+   */
+  enum?: string[];
+  /**
    * Zigbee devices report on change, so a quiet value is not a stale one:
    * signalk-server's staleness check only times out `periodic` paths.
    */
@@ -332,6 +337,14 @@ export function exposeMapping(expose: Expose, basePath: string): PathMapping {
   };
   if (expose.description !== undefined) meta.description = expose.description;
   if (conversion.units !== undefined) meta.units = conversion.units;
+  if (
+    expose.type === "enum" &&
+    Array.isArray(expose.values) &&
+    expose.values.length > 0 &&
+    expose.values.every((value) => typeof value === "string")
+  ) {
+    meta.enum = [...(expose.values as string[])];
+  }
   const renderer =
     expose.unit !== undefined ? RENDERERS[expose.unit] : undefined;
   if (renderer !== undefined) meta.renderer = renderer;

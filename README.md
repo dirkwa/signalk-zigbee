@@ -187,7 +187,10 @@ Data Browser of Signal K 2.19 and later draws it as a bar that is green from
 about LQI 100, yellow from about 50 and red below; older servers show the
 ratio as a number. Units without an SI counterpart (lx, ppm) pass
 through unchanged and are named in the path metadata. On/off values become
-`true`/`false`.
+`true`/`false`. A property with a fixed set of named values lists them in
+the path metadata (`meta.enum`), so a client can offer a choice instead of free
+text: the siren's `alarmSoundType`, for example, lists `siren_classic`,
+`tone_chirp` and the rest.
 Composite and list properties (a light's `color` with its `x`/`y`, a
 schedule, the OTA `update` block) are not mapped; use the Zigbee2MQTT
 interface for those.
