@@ -7,6 +7,7 @@ import {
   exposeMapping,
   flattenExposes,
   type Expose,
+  type PathMapping,
   type Z2mDevice,
 } from "../src/exposes.js";
 
@@ -214,7 +215,7 @@ describe("binary exposes", () => {
   });
 });
 
-it("skips set-only properties that are never reported", () => {
+it("maps set-only properties as PUT targets", () => {
   const mappings = deviceMappings(
     {
       ...device,
@@ -226,7 +227,119 @@ it("skips set-only properties that are never reported", () => {
             access: 2,
             values: ["identify"],
           },
+          {
+            type: "binary",
+            property: "siren_on",
+            label: "Siren on",
+            access: 2,
+            value_on: "ON",
+            value_off: "OFF",
+          },
         ],
+      },
+    },
+    "x",
+  );
+  expect(mappings.map((m) => [m.path, m.writable])).toEqual([
+    ["x.identify", true],
+    ["x.sirenOn", true],
+  ]);
+  const [identify, siren] = mappings as [PathMapping, PathMapping];
+  expect(identify.fromSk("identify")).toBe("identify");
+  expect(() => identify.fromSk(true)).toThrow();
+  expect(siren.fromSk(1)).toBe("ON");
+  expect(siren.fromSk(false)).toBe("OFF");
+  expect(siren.toSk("OFF")).toBe(false);
+});
+
+it("leaves out commands that reset, restart, calibrate or clear a device", () => {
+  const command = (property: string): Expose => ({
+    type: "binary",
+    property,
+    access: 2,
+    value_on: "ON",
+    value_off: "OFF",
+  });
+  const mappings = deviceMappings(
+    {
+      ...device,
+      definition: {
+        exposes: [
+          command("factory_reset"),
+          command("restart_device"),
+          command("reset_energy_meters"),
+          command("limits_calibration"),
+          command("clear_metering"),
+          command("resetEnergy"),
+          command("reboot"),
+          // Whole words only: a preset is no reset, a clearance no clear.
+          command("preset"),
+          command("clearance"),
+          // Reported settings keep their path, whatever the name.
+          { type: "numeric", property: "temperature_calibration", access: 7 },
+        ],
+      },
+    },
+    "x",
+  );
+  expect(mappings.map((m) => m.path)).toEqual([
+    "x.preset",
+    "x.clearance",
+    "x.temperatureCalibration",
+  ]);
+});
+
+it("gives a shared path to the reported value over a command", () => {
+  const command: Expose = {
+    type: "numeric",
+    property: "relative_humidity",
+    access: 2,
+  };
+  const reported: Expose = {
+    type: "numeric",
+    property: "humidity",
+    access: 1,
+    unit: "%",
+  };
+  for (const exposes of [
+    [command, reported],
+    [reported, command],
+  ]) {
+    const mappings = deviceMappings(
+      { ...device, definition: { exposes } },
+      "x",
+    );
+    expect(mappings).toHaveLength(1);
+    expect(mappings[0]).toMatchObject({
+      property: "humidity",
+      path: "x.relativeHumidity",
+      writable: false,
+    });
+  }
+});
+
+it("keeps the first reported value of a path", () => {
+  // MAZDA TR-M2Z lists system_mode twice: settable, then read-only.
+  const settable: Expose = {
+    type: "enum",
+    property: "system_mode",
+    access: 3,
+    values: ["heat"],
+  };
+  const readOnly: Expose = { ...settable, access: 1 };
+  const first = (exposes: Expose[]) =>
+    deviceMappings({ ...device, definition: { exposes } }, "x");
+  expect(first([settable, readOnly]).map((m) => m.writable)).toEqual([true]);
+  expect(first([readOnly, settable]).map((m) => m.writable)).toEqual([false]);
+});
+
+it("skips properties that are neither reported nor settable", () => {
+  const mappings = deviceMappings(
+    {
+      ...device,
+      definition: {
+        // Get without state: Zigbee2MQTT never sends this.
+        exposes: [{ type: "numeric", property: "hidden", access: 4 }],
       },
     },
     "x",

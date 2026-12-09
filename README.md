@@ -193,8 +193,19 @@ schedule, the OTA `update` block) are not mapped; use the Zigbee2MQTT
 interface for those.
 
 A PUT is converted back to Zigbee2MQTT's units and sent as a `/set` request.
+A command that Zigbee2MQTT can only set gets a path as well, as the target
+for a PUT: a SONOFF SNZB-09P siren starts sounding with a PUT of `true` to
+`…sirenOn` and stops with `false`, and a Philips Hue motion sensor blinks
+its LED with a PUT of `identify` to `…identify`. Such a path has a value
+only if Zigbee2MQTT reports one, as it does for the siren. Settings such as
+the siren's `alarmLightEnable` choose how it alarms; they do not start it.
+Many other sirens sound through the `warning` composite, which is not
+mapped. A set-only command with reset, restart, reboot, clear or
+calibrate (calibration …) as a word of its name (`factory_reset`,
+`restart_device`, `reset_energy_meters` …) gets no path; use the
+Zigbee2MQTT interface for those. This goes by the name only.
 Battery-powered sensors only listen right after they wake up: press the
-device's button before changing one of its settings.
+device's button before changing one of its settings or sending it a command.
 
 ## How it runs
 
