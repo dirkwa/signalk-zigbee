@@ -102,6 +102,8 @@ export interface Settings {
   brokerPort: number;
   mosquittoTag: string;
   pathTemplate: string;
+  /** Zigbee2MQTT's `ota.image_block_response_delay`, in milliseconds. */
+  otaBlockDelay: number;
   networks: NetworkConfig[];
   devices: DeviceOverride[];
 }
@@ -154,6 +156,24 @@ function network(raw: Raw, index: number): NetworkConfig {
   };
 }
 
+/**
+ * Zigbee2MQTT answers OTA block requests at most every 250 ms, a pace meant
+ * for networks of a hundred devices. A boat has a handful, so it gets 50 ms,
+ * Zigbee2MQTT's minimum; the device's own request pace then sets the speed.
+ */
+export const DEFAULT_OTA_BLOCK_DELAY = 50;
+const MIN_OTA_BLOCK_DELAY = 50;
+const MAX_OTA_BLOCK_DELAY = 5000;
+
+function otaBlockDelay(value: unknown): number {
+  const ms =
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.round(value)
+      : DEFAULT_OTA_BLOCK_DELAY;
+  // Zigbee2MQTT refuses to start below its minimum.
+  return Math.min(MAX_OTA_BLOCK_DELAY, Math.max(MIN_OTA_BLOCK_DELAY, ms));
+}
+
 /** Signal K does not seed schema defaults into start(); this does. */
 export function applyDefaults(raw: Raw): Settings {
   return {
@@ -162,6 +182,7 @@ export function applyDefaults(raw: Raw): Settings {
     brokerPort: int(raw.brokerPort, DEFAULT_BROKER_PORT),
     mosquittoTag: str(raw.mosquittoTag, MOSQUITTO_DEFAULT_TAG),
     pathTemplate: str(raw.pathTemplate, DEFAULT_PATH_TEMPLATE),
+    otaBlockDelay: otaBlockDelay(raw.otaBlockDelay),
     networks: records(raw.networks).map(network),
     devices: records(raw.devices)
       .map((entry) => ({
@@ -395,6 +416,19 @@ export const CONFIG_SCHEMA = {
         },
       },
     },
+    otaBlockDelay: {
+      type: "integer",
+      title: "Firmware update block interval (ms)",
+      description:
+        "The shortest time between two blocks of a device firmware update. " +
+        "50 ms suits a boat with a few devices; raise it " +
+        "if switches and sensors respond slowly during an update or " +
+        "updates abort. Zigbee2MQTT's own default is 250 ms, meant for " +
+        "homes with a hundred devices. Only for Zigbee2MQTT the plugin runs.",
+      minimum: MIN_OTA_BLOCK_DELAY,
+      maximum: MAX_OTA_BLOCK_DELAY,
+      default: DEFAULT_OTA_BLOCK_DELAY,
+    },
     manageContainers: {
       type: "boolean",
       title: "Run Mosquitto and Zigbee2MQTT",
@@ -435,5 +469,6 @@ export const UI_SCHEMA = {
     "brokerUrl",
     "brokerPort",
     "mosquittoTag",
+    "otaBlockDelay",
   ],
 } as const;
