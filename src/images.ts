@@ -1,0 +1,254 @@
+/**
+ * Device pictures for the web app, as the Zigbee2MQTT frontend shows them:
+ * a device's own icon, else the picture of its model from zigbee2mqtt.io,
+ * else, for a device Zigbee2MQTT does not know natively, its vendor's logo.
+ *
+ * Boats are often offline, so pictures from zigbee2mqtt.io are fetched by
+ * the plugin and kept on disk; once seen, a picture shows without internet.
+ */
+
+import { createHash } from "node:crypto";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+export const IMAGE_ORIGIN = "https://www.zigbee2mqtt.io/images";
+
+export type ImageKind = "devices" | "vendors";
+
+export function isImageKind(kind: string): kind is ImageKind {
+  return kind === "devices" || kind === "vendors";
+}
+
+/** What Zigbee2MQTT's bridge/devices reports about a device's definition. */
+export interface ImageDefinition {
+  model?: string;
+  vendor?: string;
+  /** "native", "generated" or "external"; missing before Zigbee2MQTT 2.0. */
+  source?: string;
+  /** The device's own icon: a URL, a data URL or `device_icons/<file>`. */
+  icon?: string;
+}
+
+/** Zigbee2MQTT's picture name for a model or vendor (its frontend's rule). */
+export function imageFileName(name: string): string {
+  return `${name.replace(/:|\s|\//g, "-")}.png`;
+}
+
+/** Icons Zigbee2MQTT saved from an upload, in its data directory. */
+const DEVICE_ICON_PATTERN = /^device_icons\/([a-z0-9]+\.[a-z0-9]+)$/i;
+
+/**
+ * Where the web app should look for a device's picture, best first. The
+ * page adds its own neutral picture at the end.
+ */
+export function deviceImageUrls(
+  apiBase: string,
+  networkId: string,
+  definition: ImageDefinition | null | undefined,
+): string[] {
+  if (!definition) return [];
+  const urls: string[] = [];
+  const icon = definition.icon;
+  if (icon !== undefined && icon !== "") {
+    const saved = DEVICE_ICON_PATTERN.exec(icon);
+    if (saved?.[1] !== undefined) {
+      urls.push(
+        `${apiBase}/networks/${encodeURIComponent(networkId)}/device-icons/` +
+          encodeURIComponent(saved[1]),
+      );
+    } else if (/^(?:https?:\/\/|data:image\/)/i.test(icon)) {
+      urls.push(icon);
+    }
+  }
+  if (definition.model) {
+    urls.push(
+      `${apiBase}/images/devices/${encodeURIComponent(imageFileName(definition.model))}`,
+    );
+  }
+  if (definition.source !== "native" && definition.vendor) {
+    urls.push(
+      `${apiBase}/images/vendors/${encodeURIComponent(imageFileName(definition.vendor))}`,
+    );
+  }
+  return urls;
+}
+
+/** A picture name the image routes accept: no path, no hidden file. */
+export function isImageFileName(file: string): boolean {
+  return (
+    file.length > 4 &&
+    file.length <= 200 &&
+    file.endsWith(".png") &&
+    !file.startsWith(".") &&
+    !/[/\\\0]/.test(file)
+  );
+}
+
+const ICON_TYPES: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+};
+
+/**
+ * An icon Zigbee2MQTT saved in a network's data directory, which only
+ * exists for a Zigbee2MQTT the plugin runs.
+ */
+export async function readDeviceIcon(
+  dataDir: string,
+  networkId: string,
+  file: string,
+): Promise<{ body: Buffer; type: string } | undefined> {
+  if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(networkId)) return undefined;
+  const match = /^[a-z0-9]+\.([a-z0-9]+)$/i.exec(file);
+  const type = ICON_TYPES[match?.[1]?.toLowerCase() ?? ""];
+  if (type === undefined) return undefined;
+  try {
+    const body = await readFile(
+      join(dataDir, "networks", networkId, "device_icons", file),
+    );
+    return { body, type };
+  } catch {
+    return undefined;
+  }
+}
+
+export type FetchLike = (
+  url: string,
+  init: { signal: AbortSignal },
+) => Promise<{
+  status: number;
+  headers: { get(name: string): string | null };
+  arrayBuffer(): Promise<ArrayBuffer>;
+}>;
+
+export interface ImageCacheOptions {
+  fetch?: FetchLike;
+  now?: () => number;
+}
+
+/** A kept picture is fetched again after this, if zigbee2mqtt.io answers. */
+export const IMAGE_MAX_AGE_MS = 30 * 24 * 3600_000;
+/** How long a picture zigbee2mqtt.io does not have is not asked for again. */
+export const MISSING_RETRY_MS = 24 * 3600_000;
+/**
+ * How long to leave zigbee2mqtt.io alone after it could not be reached;
+ * shorter than the web app's retry, so its next try asks again.
+ */
+export const OFFLINE_RETRY_MS = 30_000;
+const FETCH_TIMEOUT_MS = 10_000;
+const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+
+const PNG_SIGNATURE = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+]);
+
+/**
+ * Pictures from zigbee2mqtt.io, kept on disk. A kept picture is served even
+ * when it could not be refreshed.
+ */
+export class ImageCache {
+  private readonly fetchImpl: FetchLike;
+  private readonly now: () => number;
+  /** Until when a picture is not asked for again, by cache key. */
+  private readonly retryAfter = new Map<string, number>();
+  private readonly inFlight = new Map<string, Promise<Buffer | undefined>>();
+
+  constructor(
+    private readonly dir: string,
+    options: ImageCacheOptions = {},
+  ) {
+    this.fetchImpl = options.fetch ?? (fetch as unknown as FetchLike);
+    this.now = options.now ?? Date.now;
+  }
+
+  /** The picture, or undefined when there is none to show. */
+  get(kind: ImageKind, file: string): Promise<Buffer | undefined> {
+    if (!isImageFileName(file)) return Promise.resolve(undefined);
+    const key = `${kind}/${file}`;
+    let pending = this.inFlight.get(key);
+    if (pending === undefined) {
+      pending = this.load(kind, file, key).finally(() =>
+        this.inFlight.delete(key),
+      );
+      this.inFlight.set(key, pending);
+    }
+    return pending;
+  }
+
+  private async load(
+    kind: ImageKind,
+    file: string,
+    key: string,
+  ): Promise<Buffer | undefined> {
+    // Hashed, so any model name makes a safe file name.
+    const path = join(
+      this.dir,
+      kind,
+      `${createHash("sha256").update(file).digest("hex").slice(0, 32)}.png`,
+    );
+    let kept: Buffer | undefined;
+    let keptAt = 0;
+    try {
+      const info = await stat(path);
+      kept = await readFile(path);
+      keptAt = info.mtimeMs;
+    } catch {
+      kept = undefined;
+    }
+    const now = this.now();
+    if (kept !== undefined && now - keptAt < IMAGE_MAX_AGE_MS) return kept;
+    if ((this.retryAfter.get(key) ?? 0) > now) return kept;
+
+    const fetched = await this.download(kind, file);
+    if (fetched === "missing" || fetched === "offline") {
+      this.retryAfter.set(
+        key,
+        now + (fetched === "missing" ? MISSING_RETRY_MS : OFFLINE_RETRY_MS),
+      );
+      // A picture removed upstream keeps showing; better than none.
+      return kept;
+    }
+    this.retryAfter.delete(key);
+    try {
+      await mkdir(join(this.dir, kind), { recursive: true });
+      const tmp = `${path}.${process.pid}.tmp`;
+      await writeFile(tmp, fetched);
+      await rename(tmp, path);
+    } catch {
+      // Served anyway; kept next time the disk allows.
+    }
+    return fetched;
+  }
+
+  private async download(
+    kind: ImageKind,
+    file: string,
+  ): Promise<Buffer | "missing" | "offline"> {
+    const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+    try {
+      const res = await this.fetchImpl(
+        `${IMAGE_ORIGIN}/${kind}/${encodeURIComponent(file)}`,
+        { signal },
+      );
+      if (res.status === 404 || res.status === 410) return "missing";
+      if (res.status !== 200) return "offline";
+      const length = Number(res.headers.get("content-length") ?? "0");
+      if (length > MAX_IMAGE_BYTES) return "missing";
+      const body = Buffer.from(await res.arrayBuffer());
+      // Captive portals and error pages answer 200 with HTML.
+      if (
+        body.length > MAX_IMAGE_BYTES ||
+        !body.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
+      ) {
+        return "offline";
+      }
+      return body;
+    } catch {
+      return "offline";
+    }
+  }
+}

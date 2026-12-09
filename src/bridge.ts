@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import mqtt from "mqtt";
 import type { ActionResult } from "@signalk/server-api";
 import { PLUGIN_ID, type DeviceOverride } from "./config.js";
+import { deviceImageUrls } from "./images.js";
 import { redactUrl } from "./stack.js";
 import {
   deviceMappings,
@@ -16,6 +17,9 @@ import {
   type PathMeta,
   type Z2mDevice,
 } from "./exposes.js";
+
+/** Where the web app reaches the plugin's API. */
+const API_BASE = `/plugins/${PLUGIN_ID}/api`;
 
 export interface BridgeApp {
   debug(msg: string): void;
@@ -121,6 +125,8 @@ export interface DeviceStatus {
   model?: string;
   vendor?: string;
   description?: string;
+  /** Where the web app finds the device's picture, best first. */
+  images: string[];
   basePath: string;
   enabled: boolean;
   paths: { path: string; writable: boolean; units?: string }[];
@@ -669,6 +675,7 @@ export class ZigbeeBridge {
         model: entry.device.definition?.model,
         vendor: entry.device.definition?.vendor,
         description: entry.device.definition?.description,
+        images: deviceImageUrls(API_BASE, net.id, entry.device.definition),
         basePath: entry.basePath,
         enabled: entry.enabled,
         paths: entry.mappings.map((mapping) => ({
