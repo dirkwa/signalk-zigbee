@@ -172,6 +172,20 @@
         margin: 10px 0 0;
         overflow-wrap: anywhere;
       }
+      td.pic {
+        width: 64px;
+        padding-right: 4px;
+      }
+      .pic img {
+        display: block;
+        width: 56px;
+        height: 56px;
+        object-fit: contain;
+        border-radius: 6px;
+      }
+      .pic img.generic {
+        opacity: 0.5;
+      }
     </style>
   </head>
   <body>
@@ -208,6 +222,100 @@
           if (child != null) node.append(child);
         }
         return node;
+      }
+
+      /** Shown when no picture of the device can be had. */
+      const GENERIC_PICTURE =
+        "data:image/svg+xml," +
+        encodeURIComponent(
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none" stroke="#7d8794" stroke-width="2.5" stroke-linecap="round">' +
+            '<rect x="10" y="8" width="28" height="32" rx="5"/>' +
+            '<path d="M18 20a8 8 0 0 1 12 0M21 24a4 4 0 0 1 6 0"/>' +
+            '<circle cx="24" cy="29" r="1.5" fill="#7d8794"/></svg>',
+        );
+
+      /**
+       * One picture per device, kept across the five-second re-render so it
+       * does not flicker.
+       */
+      const pictures = new Map();
+      /**
+       * While a device shows the neutral picture, its real one is tried again
+       * this often, so it appears once the boat is back online. Only while
+       * the page is open: nothing is fetched in the background.
+       */
+      const PICTURE_RETRY_MS = 60000;
+
+      /** A source that neither loads nor fails by then is skipped. */
+      const PICTURE_TIMEOUT_MS = 15000;
+
+      /** Loads the first of the sources that works; null when none does. */
+      function firstPicture(sources) {
+        return new Promise((resolve) => {
+          let next = 0;
+          const tryNext = () => {
+            if (next >= sources.length) return resolve(null);
+            const src = sources[next++];
+            const probe = new Image();
+            let settled = false;
+            // Each source gets its own probe, so a late answer from one that
+            // was given up on cannot move the list on a second time.
+            const settle = (ok) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              probe.onload = probe.onerror = null;
+              if (ok) resolve(src);
+              else {
+                probe.src = "";
+                tryNext();
+              }
+            };
+            const timer = setTimeout(() => settle(false), PICTURE_TIMEOUT_MS);
+            probe.onload = () => settle(true);
+            probe.onerror = () => settle(false);
+            probe.src = src;
+          };
+          tryNext();
+        });
+      }
+
+      function loadPicture(pic) {
+        pic.busy = true;
+        pic.triedAt = Date.now();
+        firstPicture(pic.sources).then((src) => {
+          pic.busy = false;
+          const found = src !== null;
+          pic.img.classList.toggle("generic", !found);
+          if (found) pic.img.src = src;
+          pic.found = found;
+        });
+      }
+
+      function devicePicture(net, d) {
+        const key = `${net.id}/${d.ieeeAddress}`;
+        const sources = d.images ?? [];
+        const wanted = sources.join(" ");
+        let pic = pictures.get(key);
+        if (!pic || pic.wanted !== wanted) {
+          const img = el("img", {
+            alt: "",
+            class: "generic",
+            src: GENERIC_PICTURE,
+          });
+          pic = { img, wanted, sources, found: false, busy: false, triedAt: 0 };
+          pictures.set(key, pic);
+          if (sources.length) loadPicture(pic);
+        } else if (
+          !pic.found &&
+          !pic.busy &&
+          sources.length &&
+          Date.now() - pic.triedAt >= PICTURE_RETRY_MS
+        ) {
+          loadPicture(pic);
+        }
+        pic.img.title = [d.vendor, d.model].filter(Boolean).join(" ");
+        return el("td", { class: "pic" }, pic.img);
       }
 
       // Zigbee2MQTT's interface routes by hash, so its OTA page is #/ota.
@@ -526,6 +634,7 @@
           el(
             "tr",
             {},
+            devicePicture(net, d),
             deviceCell(net, d),
             el(
               "td",
@@ -598,6 +707,7 @@
                     el(
                       "tr",
                       {},
+                      el("th", { "aria-label": "Picture" }),
                       el("th", {}, "Device"),
                       el("th", {}, "Model"),
                       el("th", {}, "Signal K path"),
@@ -651,6 +761,14 @@
       function render(status) {
         if (!status) return;
         lastStatus = status;
+        const present = new Set(
+          status.networks.flatMap((net) =>
+            net.devices.map((d) => `${net.id}/${d.ieeeAddress}`),
+          ),
+        );
+        for (const key of pictures.keys()) {
+          if (!present.has(key)) pictures.delete(key);
+        }
         if (status.version) {
           document.getElementById("version").textContent = `v${status.version}`;
         }

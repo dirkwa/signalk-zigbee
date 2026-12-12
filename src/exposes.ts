@@ -36,6 +36,10 @@ export interface Z2mDevice {
     model?: string;
     vendor?: string;
     description?: string;
+    /** "native", "generated" or "external" (Zigbee2MQTT 2.0+). */
+    source?: string;
+    /** The device's own icon, set in Zigbee2MQTT or by its converter. */
+    icon?: string;
     exposes?: Expose[];
   } | null;
 }

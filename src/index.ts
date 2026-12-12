@@ -8,6 +8,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Plugin, ServerAPI } from "@signalk/server-api";
 import { errMsg, type StopOptions } from "signalk-container-helper";
 import {
@@ -17,6 +18,7 @@ import {
   UI_SCHEMA,
 } from "./config.js";
 import { BridgeRequestError } from "./bridge.js";
+import { ImageCache, isImageKind, readDeviceIcon } from "./images.js";
 import { UseCoordinatorError, ZigbeeRunner } from "./runner.js";
 
 interface RequestLike {
@@ -27,6 +29,8 @@ interface RequestLike {
 interface ResponseLike {
   status(code: number): ResponseLike;
   json(body: unknown): unknown;
+  set(field: string, value: string): ResponseLike;
+  send(body: Buffer): unknown;
 }
 
 type Handler = (req: RequestLike, res: ResponseLike) => unknown;
@@ -49,10 +53,29 @@ const VERSION = (
 const MAX_PERMIT_JOIN_S = 254;
 const MAX_NAME_LENGTH = 64;
 
+/**
+ * Pictures are served from the Signal K origin, so none may run script
+ * when opened on its own (an uploaded SVG icon could).
+ */
+function sendImage(res: ResponseLike, body: Buffer, type: string): void {
+  res
+    .set("Content-Type", type)
+    .set("X-Content-Type-Options", "nosniff")
+    .set("Content-Security-Policy", "default-src 'none'; sandbox")
+    .set("Cache-Control", "private, max-age=86400")
+    .send(body);
+}
+
+function noImage(res: ResponseLike): void {
+  // Not kept, so a picture that turns up later is shown.
+  res.set("Cache-Control", "no-store").status(404).json({ error: "no image" });
+}
+
 export default function createPlugin(app: ServerAPI): Plugin {
   // Kept for the process lifetime: registerWithRouter runs once, even while
   // the plugin is disabled, and Express routes cannot be removed.
   const runner = new ZigbeeRunner(app);
+  let images: ImageCache | undefined;
 
   const plugin: Plugin = {
     id: PLUGIN_ID,
@@ -82,6 +105,46 @@ export default function createPlugin(app: ServerAPI): Plugin {
       // GET /plugins/signalk-zigbee/api/status
       readonly.get("/api/status", (_req, res) => {
         res.json({ ...runner.status(), version: VERSION });
+      });
+
+      // GET /plugins/signalk-zigbee/api/images/(devices|vendors)/<name>.png
+      // — a picture from zigbee2mqtt.io, kept on disk for offline use.
+      readonly.get("/api/images/:kind/:file", (req, res) => {
+        const kind = req.params.kind ?? "";
+        const file = req.params.file ?? "";
+        // Only pictures of paired devices, so a client cannot make the
+        // server fetch, or remember, any name it likes.
+        const url = `/plugins/${PLUGIN_ID}/api/images/${kind}/${encodeURIComponent(file)}`;
+        if (
+          !isImageKind(kind) ||
+          !runner
+            .status()
+            .networks.some((net) =>
+              net.devices.some((d) => d.images.includes(url)),
+            )
+        ) {
+          noImage(res);
+          return;
+        }
+        images ??= new ImageCache(join(app.getDataDirPath(), "image-cache"));
+        images.get(kind, file).then(
+          (body) => (body ? sendImage(res, body, "image/png") : noImage(res)),
+          () => noImage(res),
+        );
+      });
+
+      // GET /plugins/signalk-zigbee/api/networks/:id/device-icons/<file>
+      // — an icon uploaded in Zigbee2MQTT, from the network's data directory.
+      readonly.get("/api/networks/:id/device-icons/:file", (req, res) => {
+        readDeviceIcon(
+          app.getDataDirPath(),
+          req.params.id ?? "",
+          req.params.file ?? "",
+        ).then(
+          (icon) =>
+            icon ? sendImage(res, icon.body, icon.type) : noImage(res),
+          () => noImage(res),
+        );
       });
 
       // GET /plugins/signalk-zigbee/api/frontend-tokens — admin only: each

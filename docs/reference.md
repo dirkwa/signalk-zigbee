@@ -118,6 +118,19 @@ five seconds). A new device is named after its IEEE address; admins can
 the full Zigbee2MQTT interface is linked from the same page, for OTA updates
 and the network map; a Zigbee2MQTT that runs elsewhere is opened directly.
 
+The device list shows a picture of each device, as the Zigbee2MQTT
+interface does: an icon set for the device in Zigbee2MQTT, else the
+picture of its model from zigbee2mqtt.io, else its vendor's logo there
+for a device Zigbee2MQTT does not support natively. The plugin fetches the
+pictures from zigbee2mqtt.io while the page is open and keeps them in
+`plugin-config-data/signalk-zigbee/image-cache/`, so once seen they show
+without internet. An icon in Zigbee2MQTT's `device_icons` directory is
+served from there; an icon given as a web address is loaded by the browser
+directly and needs that site to be reachable. A device without one shows a neutral picture; while the
+page stays open, its real picture is tried again every minute, so it
+appears once the boat is back online. Nothing is fetched in the
+background.
+
 When Zigbee2MQTT has a firmware update for a device, the device list marks
 it, with the release notes as a tooltip and, for a Zigbee2MQTT the plugin
 runs, a link to Zigbee2MQTT's OTA page, and the plugin status counts it (`main: online, 2 devices, 1
