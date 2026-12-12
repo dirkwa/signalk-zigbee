@@ -246,17 +246,36 @@
        */
       const PICTURE_RETRY_MS = 60000;
 
+      /** A source that neither loads nor fails by then is skipped. */
+      const PICTURE_TIMEOUT_MS = 15000;
+
       /** Loads the first of the sources that works; null when none does. */
       function firstPicture(sources) {
         return new Promise((resolve) => {
-          const probe = new Image();
           let next = 0;
           const tryNext = () => {
             if (next >= sources.length) return resolve(null);
-            probe.src = sources[next++];
+            const src = sources[next++];
+            const probe = new Image();
+            let settled = false;
+            // Each source gets its own probe, so a late answer from one that
+            // was given up on cannot move the list on a second time.
+            const settle = (ok) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              probe.onload = probe.onerror = null;
+              if (ok) resolve(src);
+              else {
+                probe.src = "";
+                tryNext();
+              }
+            };
+            const timer = setTimeout(() => settle(false), PICTURE_TIMEOUT_MS);
+            probe.onload = () => settle(true);
+            probe.onerror = () => settle(false);
+            probe.src = src;
           };
-          probe.onload = () => resolve(probe.src);
-          probe.onerror = tryNext;
           tryNext();
         });
       }

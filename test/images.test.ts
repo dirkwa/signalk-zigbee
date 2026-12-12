@@ -97,6 +97,13 @@ describe("deviceImageUrls", () => {
       deviceImageUrls(API, "main", {
         model: "A",
         source: "native",
+        icon: "device_icons/my-device.png",
+      })[0],
+    ).toBe(`${API}/networks/main/device-icons/my-device.png`);
+    expect(
+      deviceImageUrls(API, "main", {
+        model: "A",
+        source: "native",
         icon: "https://example.org/x.png",
       })[0],
     ).toBe("https://example.org/x.png");
@@ -160,6 +167,15 @@ describe("readDeviceIcon", () => {
     expect(icon?.type).toBe("image/svg+xml");
   });
 
+  it("reads an icon set by name", async () => {
+    writeFileSync(
+      join(dir, "networks", "main", "device_icons", "my-device.png"),
+      "png",
+    );
+    const icon = await readDeviceIcon(dir, "main", "my-device.png");
+    expect(icon?.type).toBe("image/png");
+  });
+
   it("reads an icon Zigbee2MQTT saved", async () => {
     const icon = await readDeviceIcon(dir, "main", "ab12.svg");
     expect(icon?.type).toBe("image/svg+xml");
@@ -171,6 +187,8 @@ describe("readDeviceIcon", () => {
     expect(await readDeviceIcon(dir, "..", "ab12.svg")).toBeUndefined();
     expect(await readDeviceIcon(dir, "main", "../x.png")).toBeUndefined();
     expect(await readDeviceIcon(dir, "main", "ab12.txt")).toBeUndefined();
+    expect(await readDeviceIcon(dir, "main", "..png")).toBeUndefined();
+    expect(await readDeviceIcon(dir, "main", "a/../b.png")).toBeUndefined();
   });
 });
 

@@ -36,10 +36,12 @@ export function imageFileName(name: string): string {
 }
 
 /**
- * An icon Zigbee2MQTT saved from an upload: `<md5>.<subtype>` in its data
- * directory, where an SVG's subtype is `svg+xml`.
+ * An icon in Zigbee2MQTT's `device_icons` directory: one set by name in its
+ * configuration, or an upload it saved as `<md5>.<subtype>`, where an SVG's
+ * subtype is `svg+xml`. A bare name, so no path leaves the directory.
  */
-const ICON_FILE_PATTERN = /^[a-z0-9]+\.([a-z0-9]+(?:\+xml)?)$/i;
+const ICON_FILE_PATTERN =
+  /^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*\.([a-z0-9]+(?:\+xml)?)$/i;
 
 /**
  * Where the web app should look for a device's picture, best first. The
@@ -277,11 +279,14 @@ export class ImageCache {
         `${IMAGE_ORIGIN}/${kind}/${encodeURIComponent(file)}`,
         { signal },
       );
-      if (res.status === 404 || res.status === 410) return "missing";
-      if (res.status !== 200) return "offline";
+      if (res.status !== 200) {
+        // Releases the connection now rather than at the timeout.
+        await res.body?.cancel().catch(() => undefined);
+        return res.status === 404 || res.status === 410 ? "missing" : "offline";
+      }
       const length = Number(res.headers.get("content-length") ?? "0");
       if (length > MAX_IMAGE_BYTES || res.body === null) {
-        await res.body?.cancel();
+        await res.body?.cancel().catch(() => undefined);
         return "missing";
       }
       const body = await readLimited(res.body, MAX_IMAGE_BYTES);
