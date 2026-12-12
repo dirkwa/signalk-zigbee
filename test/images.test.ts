@@ -256,7 +256,11 @@ describe("ImageCache", () => {
   it("refuses a picture that is too large", async () => {
     for (const withLength of [true, false]) {
       const { fetch } = fakeFetch(() =>
-        answer(200, Buffer.alloc(3 * 1024 * 1024), withLength),
+        answer(
+          200,
+          Buffer.concat([PNG, Buffer.alloc(3 * 1024 * 1024)]),
+          withLength,
+        ),
       );
       expect(
         await new ImageCache(newDir(), { fetch }).get("devices", "x.png"),
