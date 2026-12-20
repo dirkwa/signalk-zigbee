@@ -217,8 +217,23 @@ describe("CoordinatorDiscovery", () => {
       const { discovery, browser } = await started();
       await vi.advanceTimersByTimeAsync(REQUERY_FIRST_MS);
       discovery.stop();
+      expect(vi.getTimerCount()).toBe(0);
       await vi.advanceTimersByTimeAsync(10 * REQUERY_MAX_MS);
       expect(browser.queries).toBe(1);
+    });
+
+    it("starts over after a restart, with one timer", async () => {
+      const { discovery, browser } = await started();
+      await vi.advanceTimersByTimeAsync(REQUERY_FIRST_MS);
+      discovery.stop();
+      // The fake hands out the same browser again.
+      await discovery.start();
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(REQUERY_FIRST_MS);
+      expect(browser.queries).toBe(2);
+      await vi.advanceTimersByTimeAsync(2 * REQUERY_FIRST_MS);
+      expect(browser.queries).toBe(3);
+      discovery.stop();
     });
 
     it("keeps asking when a query cannot be sent", async () => {
