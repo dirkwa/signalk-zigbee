@@ -1,9 +1,11 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   coordinatorFromService,
   CoordinatorDiscovery,
   matchesCoordinator,
+  REQUERY_FIRST_MS,
+  REQUERY_MAX_MS,
   type BonjourLike,
   type MdnsService,
 } from "../src/discovery.js";
@@ -17,6 +19,10 @@ const SERVICE: MdnsService = {
 };
 
 class FakeBrowser extends EventEmitter {
+  queries = 0;
+  update() {
+    this.queries++;
+  }
   stop() {}
 }
 
@@ -160,5 +166,85 @@ describe("CoordinatorDiscovery", () => {
     expect(destroyed).toBe(1);
     discovery.stop();
     expect(destroyed).toBe(2);
+  });
+
+  describe("asking again", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function started() {
+      vi.useFakeTimers();
+      const fake = fakeBonjour();
+      const discovery = new CoordinatorDiscovery(
+        () => {},
+        async () => fake.bonjour,
+      );
+      await discovery.start();
+      return { discovery, ...fake };
+    }
+
+    it("asks after a second, then twice as long each time", async () => {
+      const { discovery, browser } = await started();
+      await vi.advanceTimersByTimeAsync(REQUERY_FIRST_MS - 1);
+      expect(browser.queries).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(browser.queries).toBe(1);
+      await vi.advanceTimersByTimeAsync(2 * REQUERY_FIRST_MS);
+      expect(browser.queries).toBe(2);
+      await vi.advanceTimersByTimeAsync(4 * REQUERY_FIRST_MS - 1);
+      expect(browser.queries).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(browser.queries).toBe(3);
+      discovery.stop();
+    });
+
+    it("asks at most once an hour", async () => {
+      const { discovery, browser } = await started();
+      // 1 s + 2 s + … + 2048 s, then 3600 s instead of 4096 s.
+      await vi.advanceTimersByTimeAsync((2 ** 12 - 1) * REQUERY_FIRST_MS);
+      expect(browser.queries).toBe(12);
+      await vi.advanceTimersByTimeAsync(REQUERY_MAX_MS - 1);
+      expect(browser.queries).toBe(12);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(browser.queries).toBe(13);
+      await vi.advanceTimersByTimeAsync(REQUERY_MAX_MS);
+      expect(browser.queries).toBe(14);
+      discovery.stop();
+    });
+
+    it("stops asking when stopped", async () => {
+      const { discovery, browser } = await started();
+      await vi.advanceTimersByTimeAsync(REQUERY_FIRST_MS);
+      discovery.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(10 * REQUERY_MAX_MS);
+      expect(browser.queries).toBe(1);
+    });
+
+    it("starts over after a restart, with one timer", async () => {
+      const { discovery, browser } = await started();
+      await vi.advanceTimersByTimeAsync(REQUERY_FIRST_MS);
+      discovery.stop();
+      // The fake hands out the same browser again.
+      await discovery.start();
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(REQUERY_FIRST_MS);
+      expect(browser.queries).toBe(2);
+      await vi.advanceTimersByTimeAsync(2 * REQUERY_FIRST_MS);
+      expect(browser.queries).toBe(3);
+      discovery.stop();
+    });
+
+    it("keeps asking when a query cannot be sent", async () => {
+      const { discovery, browser } = await started();
+      browser.update = () => {
+        browser.queries++;
+        throw new Error("socket closed");
+      };
+      await vi.advanceTimersByTimeAsync(3 * REQUERY_FIRST_MS);
+      expect(browser.queries).toBe(2);
+      discovery.stop();
+    });
   });
 });
