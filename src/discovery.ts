@@ -10,6 +10,13 @@ import { isIP } from "node:net";
 import { lookup } from "node:dns/promises";
 import { ESPOS_COORDINATOR_PORT, ESPOS_MDNS_SERVICE } from "./config.js";
 
+// bonjour-service sends one query when browsing starts and only listens after
+// that. A multicast query to a gateway on Wi-Fi is easily lost, so the query
+// is repeated as RFC 6762 §5.2 has it: after a second, then twice as long
+// each time, up to once an hour.
+export const REQUERY_FIRST_MS = 1_000;
+export const REQUERY_MAX_MS = 3_600_000;
+
 /** The subset of a bonjour-service `Service` we rely on. */
 export interface MdnsService {
   name?: string;
@@ -32,6 +39,8 @@ export interface Coordinator {
 
 interface Browser {
   on(event: string, listener: (service: MdnsService) => void): unknown;
+  /** Sends the query again. */
+  update(): void;
   stop(): void;
 }
 
@@ -90,6 +99,7 @@ export function matchesCoordinator(spec: string, c: Coordinator): boolean {
 export class CoordinatorDiscovery {
   private bonjour: BonjourLike | undefined;
   private browser: Browser | undefined;
+  private requery: ReturnType<typeof setTimeout> | undefined;
   private readonly found = new Map<string, Coordinator>();
   /** Bumped by every stop; a start that a stop overtook backs out. */
   private generation = 0;
@@ -145,11 +155,28 @@ export class CoordinatorDiscovery {
     browser.on("srv-update", handle);
     browser.on("txt-update", handle);
     this.browser = browser;
+    this.queryAgain(browser, REQUERY_FIRST_MS);
+  }
+
+  private queryAgain(browser: Browser, wait: number): void {
+    const timer = setTimeout(() => {
+      if (this.browser !== browser) return;
+      try {
+        browser.update();
+      } catch {
+        // The next query tries again.
+      }
+      this.queryAgain(browser, Math.min(wait * 2, REQUERY_MAX_MS));
+    }, wait);
+    timer.unref?.();
+    this.requery = timer;
   }
 
   stop(): void {
     this.generation++;
     this.starting = undefined;
+    clearTimeout(this.requery);
+    this.requery = undefined;
     try {
       this.browser?.stop();
       this.bonjour?.destroy();
