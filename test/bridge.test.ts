@@ -109,6 +109,47 @@ function sensor(name: string, ieee = "0x00124b0029fd1234") {
   };
 }
 
+// A Tuya TS0044 four-button switch, reduced to what the tests read.
+function button(name: string) {
+  return {
+    ieee_address: "0xa4c1383664e97c38",
+    friendly_name: name,
+    type: "EndDevice",
+    supported: true,
+    definition: {
+      model: "TS0044_2",
+      vendor: "Tuya",
+      exposes: [
+        {
+          type: "enum",
+          name: "action",
+          property: "action",
+          access: 1,
+          values: ["1_single", "1_double"],
+          label: "Action",
+        },
+        {
+          type: "numeric",
+          name: "action_group",
+          property: "action_group",
+          access: 1,
+          label: "Action group",
+        },
+        {
+          type: "numeric",
+          name: "battery",
+          property: "battery",
+          access: 1,
+          unit: "%",
+          value_min: 0,
+          value_max: 100,
+          label: "Battery",
+        },
+      ],
+    },
+  };
+}
+
 const COORDINATOR = {
   ieee_address: "0x0000",
   friendly_name: "Coordinator",
@@ -1000,6 +1041,43 @@ describe("ZigbeeBridge", () => {
       expect(Date.parse(lastUpdate().timestamp!)).toBeGreaterThanOrEqual(
         before,
       );
+    });
+
+    it("does not read a button's last action from its retained state", () => {
+      const retained = (body: unknown) =>
+        mqtt.emit(
+          "message",
+          `${BASE}/Blinds`,
+          Buffer.from(JSON.stringify(body)),
+          { retain: true },
+        );
+      makeBridge();
+      // Before the device list, and after it.
+      retained({ action: "1_double", action_group: 3, battery: 100 });
+      mqtt.deliver(`${BASE}/bridge/devices`, [button("Blinds")]);
+      retained({ action: "1_double", action_group: 3, battery: 90 });
+      expect(app.values()["zigbee.main.blinds.battery"]).toBe(0.9);
+      expect(app.values()).not.toHaveProperty("zigbee.main.blinds.action");
+      expect(app.values()).not.toHaveProperty("zigbee.main.blinds.actionGroup");
+
+      mqtt.deliver(`${BASE}/Blinds`, { action: "1_single", battery: 90 });
+      expect(app.values()["zigbee.main.blinds.action"]).toBe("1_single");
+    });
+
+    it("does not read a button's last action from a state held while it was offline", () => {
+      makeBridge();
+      mqtt.deliver(`${BASE}/bridge/devices`, [button("Blinds")]);
+      mqtt.deliver(`${BASE}/Blinds/availability`, { state: "offline" });
+      mqtt.emit(
+        "message",
+        `${BASE}/Blinds`,
+        Buffer.from(JSON.stringify({ action: "1_double", battery: 90 })),
+        { retain: true },
+      );
+      mqtt.deliver(`${BASE}/Blinds/availability`, { state: "online" });
+      expect(app.values()["zigbee.main.blinds.battery"]).toBe(0.9);
+      // Emptied when the device went offline, and not filled again.
+      expect(app.values()["zigbee.main.blinds.action"]).toBeNull();
     });
 
     it("forgets early state that an empty retained message cleared", () => {
