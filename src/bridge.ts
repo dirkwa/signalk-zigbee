@@ -44,7 +44,11 @@ export interface MqttClientLike {
   on(event: "error", listener: (err: Error) => void): unknown;
   on(
     event: "message",
-    listener: (topic: string, payload: Buffer) => void,
+    listener: (
+      topic: string,
+      payload: Buffer,
+      packet?: { retain?: boolean },
+    ) => void,
   ): unknown;
   subscribe(
     topic: string | string[],
@@ -257,6 +261,8 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_EARLY_STATES = 256;
 /** Zigbee2MQTT echoes this field in the matching bridge/response. */
 const TRANSACTION_BYTES = 6;
+/** Properties of a device state that report an event, not a state. */
+const ACTION_KEY = /^action(_|$)/;
 const AVAILABILITY_SUFFIX = "/availability";
 /** Wait before asking again for a restart that could not be asked for. */
 const RESTART_RETRY_MS = 30_000;
@@ -600,7 +606,9 @@ export class ZigbeeBridge {
     client.on("error", (err) => {
       this.app.debug(`MQTT: ${err.message}`);
     });
-    client.on("message", (topic, payload) => this.onMessage(topic, payload));
+    client.on("message", (topic, payload, packet) =>
+      this.onMessage(topic, payload, packet?.retain === true),
+    );
   }
 
   async stop(): Promise<void> {
@@ -825,7 +833,7 @@ export class ZigbeeBridge {
     });
   }
 
-  private onMessage(topic: string, payload: Buffer): void {
+  private onMessage(topic: string, payload: Buffer, retained = false): void {
     const slash = topic.indexOf("/");
     if (slash < 0) return;
     const net = this.networks.get(topic.slice(0, slash));
@@ -916,6 +924,17 @@ export class ZigbeeBridge {
       net.held.delete(rest);
       this.noteFirmware(net, rest, undefined);
       return;
+    }
+    // A button's action is an event, but the broker keeps the last one in
+    // the device's retained state and hands it to every client that
+    // subscribes. Read again on each plugin start or MQTT reconnect, it
+    // would look like a new press to anything that reacts to presses. Keys
+    // starting with action_ go too, as Zigbee2MQTT keeps none of them in
+    // its own state cache either.
+    if (retained) {
+      for (const key of Object.keys(body)) {
+        if (ACTION_KEY.test(key)) delete (body as Record<string, unknown>)[key];
+      }
     }
     // Even a state that waits below tells what Zigbee2MQTT has for the
     // device's firmware.
